@@ -1,0 +1,227 @@
+name: AWS PSM Deploy
+
+# Builds the PSM server image, pushes it to ECR under an immutable tag, and
+# rolls it out to the production EC2 instance through the SSM deploy document.
+# The instance pulls the image by digest and rolls back if /status fails.
+#
+# Manual dispatch only. The deploy role trusts the OIDC subject
+# repo:qash-finance/private-state-manager:ref:refs/heads/main, so this workflow
+# must be dispatched from main. The guard step fails fast on any other ref.
+#
+# Infrastructure source (aws/psm in the devops repo):
+#   iam.tf   role q3labs-psm-prod-github-deploy (path /q3labs/), SSM document
+#            q3labs-psm-prod-deploy
+#   main.tf  ECR repository q3labs/psm (IMMUTABLE tags)
+#   files/deploy.sh  rollout and rollback on the instance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-psm-prod-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-1
+  AWS_ACCOUNT_ID: "979375014937"
+  ROLE_TO_ASSUME: arn:aws:iam::979375014937:role/q3labs/q3labs-psm-prod-github-deploy
+  ECR_REPOSITORY: q3labs/psm
+  SSM_DOCUMENT: q3labs-psm-prod-deploy
+  INSTANCE_NAME_TAG: q3labs-psm-prod
+
+jobs:
+  deploy:
+    name: Build and deploy PSM (production)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Guard ref
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Dispatch this workflow from main. The AWS deploy role only trusts refs/heads/main (got $GITHUB_REF)."
+            exit 1
+          fi
+
+      - name: Harden the runner
+        uses: step-security/harden-runner@95d9a5deda9de15063e7595e9719c11c38c90ae2 # v2.13.2
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: psm-deploy-${{ github.run_id }}
+
+      # ECR tags are immutable. If this commit was already pushed, reuse its
+      # digest so a re-run or a redeploy of an earlier commit does not try to
+      # overwrite the tag. Any describe failure is treated as "not found" and
+      # falls through to a build, which then fails loudly if ECR is unreachable.
+      - name: Check whether the commit image already exists
+        id: existing
+        run: |
+          tag="git-${GITHUB_SHA}"
+          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
+          set +e
+          digest=$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$tag" \
+            --query 'imageDetails[0].imageDigest' --output text 2>/dev/null)
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ] && [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Tag $tag already in ECR at $digest, skipping build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.existing.outputs.build == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ECR
+        if: steps.existing.outputs.build == 'true'
+        run: |
+          registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$registry"
+
+      # provenance and sbom are off so the pushed tag is one linux/amd64
+      # manifest. Its digest is the one deploy.sh pulls with
+      # "docker pull <repo>@<digest>".
+      - name: Build and push image
+        id: build
+        if: steps.existing.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ steps.existing.outputs.image_tag }}
+
+      - name: Resolve image digest
+        id: digest
+        env:
+          DIGEST_FROM_BUILD: ${{ steps.build.outputs.digest }}
+          DIGEST_EXISTING: ${{ steps.existing.outputs.digest }}
+        run: |
+          digest="${DIGEST_FROM_BUILD:-$DIGEST_EXISTING}"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::No valid image digest (got '$digest')."
+            exit 1
+          fi
+          # Confirm ECR holds this digest under the expected tag before deploying.
+          aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageDigest="$digest" \
+            --query 'imageDetails[0].imageDigest' --output text >/dev/null
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${ECR_REPOSITORY}@${digest}"
+
+      - name: Send deploy command to the instance
+        id: send
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: |
+          command_id=$(aws ssm send-command \
+            --document-name "$SSM_DOCUMENT" \
+            --targets "Key=tag:Name,Values=$INSTANCE_NAME_TAG" \
+            --parameters "ImageDigest=$DIGEST" \
+            --max-concurrency 1 \
+            --max-errors 0 \
+            --comment "PSM deploy ${GITHUB_SHA} run ${GITHUB_RUN_ID}" \
+            --query 'Command.CommandId' --output text)
+          echo "command_id=$command_id" >> "$GITHUB_OUTPUT"
+          echo "SSM command $command_id sent."
+
+      - name: Wait for the deploy result
+        id: wait
+        env:
+          COMMAND_ID: ${{ steps.send.outputs.command_id }}
+        run: |
+          # The document's own timeout is 600s, plus up to 120s of health checks.
+          # This loop allows 20 minutes.
+          instance_id=""
+          for _ in $(seq 1 30); do
+            instance_id=$(aws ssm list-command-invocations --command-id "$COMMAND_ID" \
+              --query 'CommandInvocations[0].InstanceId' --output text 2>/dev/null || true)
+            if [ -n "$instance_id" ] && [ "$instance_id" != "None" ]; then break; fi
+            sleep 2
+          done
+          if [ -z "$instance_id" ] || [ "$instance_id" = "None" ]; then
+            echo "::error::No invocation found for command $COMMAND_ID."
+            exit 1
+          fi
+          echo "instance_id=$instance_id" >> "$GITHUB_OUTPUT"
+
+          status=""
+          for _ in $(seq 1 120); do
+            status=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" \
+              --instance-id "$instance_id" --query 'Status' --output text)
+            case "$status" in
+              Pending|InProgress|Delayed) sleep 10 ;;
+              *) break ;;
+            esac
+          done
+
+          echo "Status: $status"
+          aws ssm get-command-invocation --command-id "$COMMAND_ID" \
+            --instance-id "$instance_id" --query 'StandardOutputContent' --output text || true
+          if [ "$status" != "Success" ]; then
+            aws ssm get-command-invocation --command-id "$COMMAND_ID" \
+              --instance-id "$instance_id" --query 'StandardErrorContent' --output text || true
+            echo "::error::Deploy finished with status '${status:-timeout}'. deploy.sh rolls back on an unhealthy /status; check the instance before retrying."
+            exit 1
+          fi
+
+      - name: Check Slack configuration
+        id: slack
+        env:
+          HAS_TOKEN: ${{ secrets.SLACK_BOT_TOKEN != '' }}
+          HAS_CHANNEL: ${{ secrets.SLACK_CHANNEL_ID != '' }}
+        run: |
+          if [ "$HAS_TOKEN" = "true" ] && [ "$HAS_CHANNEL" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Slack secrets not set, skipping notification."
+          fi
+
+      - name: Notify Slack
+        if: always() && steps.slack.outputs.enabled == 'true'
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          JOB_STATUS: ${{ job.status }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$JOB_STATUS" = "success" ]; then
+            text=":rocket: *[production] PSM deployed to AWS*\nImage: \`${DIGEST:-unknown}\`\nBy: ${GITHUB_ACTOR} | ${RUN_URL}"
+          else
+            text=":x: *[production] PSM AWS deploy failed*\nImage: \`${DIGEST:-not resolved}\`\nBy: ${GITHUB_ACTOR} | ${RUN_URL}"
+          fi
+          payload=$(jq -n --arg channel "$SLACK_CHANNEL_ID" --arg text "$(printf '%b' "$text")" \
+            '{channel: $channel, text: $text}')
+          curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            --data "$payload" \
+            | jq -e '.ok == true' >/dev/null || echo "::warning::Slack notification failed."
