@@ -112,6 +112,8 @@ jobs:
           file: Dockerfile
           platforms: linux/amd64
           push: true
+          build-args: |
+            GUARDIAN_GIT_SHA=${{ github.sha }}
           provenance: false
           sbom: false
           tags: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:${{ steps.existing.outputs.image_tag }}
