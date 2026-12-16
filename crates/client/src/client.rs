@@ -1,26 +1,34 @@
 use crate::auth::Auth;
 use crate::error::{ClientError, ClientResult};
+use crate::execution::ProposalExecution;
 use crate::keystore::Signer;
 use crate::proto::guardian_client::GuardianClient as GuardianGrpcClient;
 use crate::proto::{
-    AbandonDeltaCandidateRequest, AbandonDeltaCandidateResponse, AuthConfig, ConfigureRequest,
-    ConfigureResponse, GetAccountByKeyCommitmentRequest, GetAccountByKeyCommitmentResponse,
-    GetCanonicalNonceRequest, GetCanonicalNonceResponse, GetDeltaHistoryRequest,
-    GetDeltaHistoryResponse, GetDeltaProposalRequest, GetDeltaProposalResponse,
+    AbandonDeltaCandidateRequest, AbandonDeltaCandidateResponse, AuthConfig,
+    CheckDeltaProposalRequest, CheckDeltaProposalResponse, ConfigureRequest, ConfigureResponse,
+    ExecuteDeltaProposalRequest, GetAccountByKeyCommitmentRequest,
+    GetAccountByKeyCommitmentResponse, GetCanonicalNonceRequest, GetCanonicalNonceResponse,
+    GetCurrentExecutionRequest, GetDeltaHistoryRequest, GetDeltaHistoryResponse,
+    GetDeltaProposalExecutionRequest, GetDeltaProposalRequest, GetDeltaProposalResponse,
     GetDeltaProposalsRequest, GetDeltaProposalsResponse, GetDeltaRequest, GetDeltaResponse,
-    GetDeltaSinceRequest, GetDeltaSinceResponse, GetPubkeyRequest, GetStateRequest,
-    GetStateResponse, ProposalSignature as ProtoProposalSignature, PushDeltaProposalRequest,
+    GetDeltaSinceRequest, GetDeltaSinceResponse, GetPoliciesRequest, GetPoliciesResponse,
+    GetPubkeyRequest, GetStateRequest, GetStateResponse, GetStateTailRequest, GetStateTailResponse,
+    ProposalSignature as ProtoProposalSignature, PushDeltaProposalRequest,
     PushDeltaProposalResponse, PushDeltaRequest, PushDeltaResponse, RevokeAllSessionsRequest,
     RevokeSessionRequest, SessionGrantFields, SignDeltaProposalRequest, SignDeltaProposalResponse,
 };
 use chrono::Utc;
 use guardian_shared::ProposalSignature as JsonProposalSignature;
 use guardian_shared::auth_request_message::AuthRequestMessage;
-use guardian_shared::auth_request_payload::AuthRequestPayload;
+use guardian_shared::auth_request_payload::{AuthRequestPayload, SignedOperation};
 use guardian_shared::hex::{FromHex, IntoHex};
 use guardian_shared::lookup_auth_message::LookupAuthMessage;
 use guardian_shared::session_grant::{SessionGrant, SessionLogoutMessage, SessionRevokeAllMessage};
 use guardian_shared::session_key::SessionKey;
+use guardian_shared::session_request::{
+    ReplayPolicy, SESSION_REQUEST_AUTH_FORMAT, SESSION_REQUEST_VERSION, SessionOperation,
+    SessionRequestEnvelope, SessionTransport,
+};
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -81,6 +89,75 @@ pub struct SessionInfo {
 struct ActiveSession {
     key: SessionKey,
     info: SessionInfo,
+    timestamps: SessionTimestamps,
+    /// One lock per account, held by a session write from minting its
+    /// timestamp through its last replay retry, so this client's writes to an
+    /// account reach Guardian in timestamp order and never lose the strict
+    /// write floor to each other. Reads do not take it.
+    writes: std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// A session write's turn on one account. A write is only sent signed by the
+/// session whose turn it holds: when that session was replaced while the
+/// write waited, it takes the new session's turn instead. A write whose
+/// session ended while it waited is signed once by the wallet and sent
+/// without a turn.
+pub(crate) struct WriteTurn {
+    session_public_key: String,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl WriteTurn {
+    fn session_public_key(&self) -> &str {
+        &self.session_public_key
+    }
+}
+
+/// How far a session request timestamp may run ahead of the local clock.
+const SESSION_TIMESTAMP_MAX_AHEAD_MS: i64 = 1_000;
+
+/// A next timestamp this far ahead of the local clock means the clock stepped
+/// back, so reservation restarts from the clock instead of waiting the step out.
+const SESSION_CLOCK_STEP_BACK_MS: i64 = 5_000;
+
+/// After a replay rejection the next timestamp jumps to within this much below
+/// the ahead limit, at random, so it clears a floor another client of the same
+/// session left, and two of them stop colliding.
+const SESSION_REPLAY_JUMP_SPREAD_MS: u64 = 200;
+
+/// Strictly increasing request timestamps per account, shared by every client
+/// using the session, so two otherwise identical requests are never the same
+/// signed bytes. Accounts are independent: a burst on one does not push
+/// another's timestamps ahead of the clock.
+#[derive(Default)]
+struct SessionTimestamps(std::collections::HashMap<String, i64>);
+
+impl SessionTimestamps {
+    /// The next timestamp for `account_id`, or how long to wait when it would
+    /// run more than [`SESSION_TIMESTAMP_MAX_AHEAD_MS`] ahead of `now_ms`.
+    /// Moves `account_id`'s next timestamp to `now_ms` plus the ahead limit,
+    /// less `offset_ms`, unless it is already past that.
+    fn jump(&mut self, account_id: &str, now_ms: i64, offset_ms: i64) {
+        let target = now_ms + SESSION_TIMESTAMP_MAX_AHEAD_MS - offset_ms - 1;
+        let last = self.0.entry(account_id.to_string()).or_insert(i64::MIN);
+        *last = (*last).max(target);
+    }
+
+    fn reserve(&mut self, account_id: &str, now_ms: i64) -> Result<i64, Duration> {
+        let mut last = self.0.get(account_id).copied().unwrap_or(i64::MIN);
+        if last.saturating_sub(now_ms) > SESSION_CLOCK_STEP_BACK_MS {
+            last = now_ms - 1;
+        }
+        let next = now_ms.max(last.saturating_add(1));
+        let ahead = next - now_ms;
+        if ahead > SESSION_TIMESTAMP_MAX_AHEAD_MS {
+            return Err(Duration::from_millis(
+                (ahead - SESSION_TIMESTAMP_MAX_AHEAD_MS) as u64,
+            ));
+        }
+        self.0.insert(account_id.to_string(), next);
+        Ok(next)
+    }
 }
 
 /// Holds a client's session. Clones share it: clients created per operation
@@ -127,8 +204,9 @@ const SESSION_EXPIRY_MARGIN_SECS: u64 = 30;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthMode {
     /// The delegated signer when a session is active, the wallet otherwise:
-    /// reads, proposal list/get and proposal create/sign (issue #219).
-    Session,
+    /// reads, proposal list/get, proposal create/sign and delta pushes
+    /// (issue #219). The session signs the request as this operation.
+    Session(SessionOperation),
     /// Always the wallet.
     Wallet,
 }
@@ -188,32 +266,28 @@ impl GuardianClient {
 
     /// Signs `request` and returns the session public key when the delegated
     /// signer signed it.
-    fn add_auth_metadata(
+    async fn add_auth_metadata(
         &self,
         request: &mut tonic::Request<impl prost::Message + std::fmt::Debug>,
         account_id: &AccountId,
+        request_payload: AuthRequestPayload,
         mode: AuthMode,
+        after_replay: bool,
     ) -> ClientResult<Option<String>> {
-        let request_payload = AuthRequestPayload::from_protobuf_message(request.get_ref());
-        let timestamp = self.next_timestamp();
-
-        if mode == AuthMode::Session {
-            let digest =
-                AuthRequestMessage::new(*account_id, timestamp, request_payload.clone()).to_word();
-            if let Some((session_public_key, signature_hex)) = self.with_active_session(|session| {
-                (
-                    session.info.session_public_key.clone(),
-                    session.key.sign_hex(digest),
-                )
-            }) {
-                attach_auth_headers(request, &session_public_key, &signature_hex, timestamp)?;
-                request
-                    .metadata_mut()
-                    .insert("x-auth-format", MetadataValue::from_static("session"));
-                return Ok(Some(session_public_key));
-            }
+        if let AuthMode::Session(operation) = mode
+            && let Some((session_public_key, signature_hex, timestamp)) = self
+                .sign_with_session(account_id, operation, &request_payload, after_replay)
+                .await
+        {
+            attach_auth_headers(request, &session_public_key, &signature_hex, timestamp)?;
+            request.metadata_mut().insert(
+                "x-auth-format",
+                MetadataValue::from_static(SESSION_REQUEST_AUTH_FORMAT),
+            );
+            return Ok(Some(session_public_key));
         }
 
+        let timestamp = self.next_timestamp();
         let (pubkey_hex, signature_hex) = if let Some(auth) = &self.auth {
             let pubkey_hex = auth.public_key_hex();
             let signature_hex = auth.sign_request_message(account_id, timestamp, request_payload);
@@ -280,7 +354,8 @@ impl GuardianClient {
             tonic::Request<Req>,
         ) -> Result<tonic::Response<Resp>, tonic::Status>,
     {
-        self.send_with_replay_retry_as(account_id, message, AuthMode::Wallet, send)
+        let payload = AuthRequestPayload::from_protobuf_message(&message);
+        self.send_with_replay_retry_as(account_id, message, payload, AuthMode::Wallet, send)
             .await
     }
 
@@ -289,6 +364,7 @@ impl GuardianClient {
     async fn send_allowing_session<Req, Resp, F>(
         &mut self,
         account_id: &AccountId,
+        operation: SessionOperation,
         message: Req,
         send: F,
     ) -> ClientResult<Resp>
@@ -299,18 +375,27 @@ impl GuardianClient {
             tonic::Request<Req>,
         ) -> Result<tonic::Response<Resp>, tonic::Status>,
     {
-        self.send_with_replay_retry_as(account_id, message, AuthMode::Session, send)
-            .await
+        let payload = AuthRequestPayload::from_protobuf_message(&message);
+        self.send_with_replay_retry_as(
+            account_id,
+            message,
+            payload,
+            AuthMode::Session(operation),
+            send,
+        )
+        .await
     }
 
-    /// Sends with `mode`, retrying `authentication_replay`. A session Guardian
-    /// ended or no longer accepts (unknown key after a restart, rotated
-    /// Guardian key or network) is dead for good, so it is dropped and the
-    /// wallet signs from then on; the caller can start a new one.
+    /// Sends with `mode`, signing over `payload` and retrying
+    /// `authentication_replay`. A session Guardian ended or no longer accepts
+    /// (unknown key after a restart, rotated Guardian key or network) is dead
+    /// for good, so it is dropped and the wallet signs from then on; the
+    /// caller can start a new one.
     async fn send_with_replay_retry_as<Req, Resp, F>(
         &mut self,
         account_id: &AccountId,
         message: Req,
+        payload: AuthRequestPayload,
         mode: AuthMode,
         mut send: F,
     ) -> ClientResult<Resp>
@@ -322,10 +407,34 @@ impl GuardianClient {
         ) -> Result<tonic::Response<Resp>, tonic::Status>,
     {
         self.discard_expired_session();
+        let session_write = match mode {
+            AuthMode::Session(operation) => operation.replay_policy() == ReplayPolicy::Write,
+            AuthMode::Wallet => false,
+        };
+        let mut write_turn = None;
         let mut retries_left = REPLAY_RETRY_LIMIT;
         loop {
+            if session_write && write_turn.is_none() {
+                write_turn = self.session_write_turn(account_id).await;
+            }
             let mut request = tonic::Request::new(message.clone());
-            let session_key = self.add_auth_metadata(&mut request, account_id, mode)?;
+            let session_key = self
+                .add_auth_metadata(
+                    &mut request,
+                    account_id,
+                    payload.clone(),
+                    mode,
+                    retries_left < REPLAY_RETRY_LIMIT,
+                )
+                .await?;
+            if session_write
+                && session_key.as_deref() != write_turn.as_ref().map(WriteTurn::session_public_key)
+            {
+                write_turn = None;
+                if session_key.is_some() {
+                    continue;
+                }
+            }
             match send(&mut self.client, request).await {
                 Ok(response) => return Ok(response.into_inner()),
                 Err(status) => {
@@ -346,8 +455,8 @@ impl GuardianClient {
     }
 
     /// Generates a delegated signer, has the configured wallet sign its grant,
-    /// and registers it. Afterwards per-account reads and proposal requests
-    /// are signed by the session key; `configure`, `push_delta`,
+    /// and registers it. Afterwards per-account reads, proposal requests and
+    /// `push_delta` are signed by the session key; `configure`,
     /// `abandon_candidate`, account lookup and `revoke_all_sessions` keep
     /// using the wallet. A session already active is replaced, not revoked.
     /// The lifetime counts in whole seconds, and the grant names no website:
@@ -405,6 +514,10 @@ impl GuardianClient {
             .create_session(tonic::Request::new(request))
             .await?
             .into_inner();
+        if let Err(error) = check_session_request_policy(&response) {
+            self.log_out_unused_session(&key).await;
+            return Err(error);
+        }
 
         let info = SessionInfo {
             signer_commitment: response.signer_commitment,
@@ -412,6 +525,8 @@ impl GuardianClient {
             expires_at,
         };
         *self.session.lock() = Some(ActiveSession {
+            timestamps: SessionTimestamps::default(),
+            writes: Default::default(),
             key,
             info: info.clone(),
         });
@@ -464,6 +579,25 @@ impl GuardianClient {
         Ok(revoked)
     }
 
+    /// Logs out a session this client registered but will not use, so it does
+    /// not stay live on the server until it expires. Best effort: the caller
+    /// is already failing.
+    async fn log_out_unused_session(&mut self, key: &SessionKey) {
+        let timestamp = self.next_timestamp();
+        let digest = SessionLogoutMessage::new(&key.public_key(), timestamp).to_word();
+        let mut request = tonic::Request::new(RevokeSessionRequest {});
+        if attach_auth_headers(
+            &mut request,
+            &key.public_key_hex(),
+            &key.sign_hex(digest),
+            timestamp,
+        )
+        .is_ok()
+        {
+            let _ = self.client.revoke_session(request).await;
+        }
+    }
+
     /// Revokes every session of the configured wallet on this Guardian,
     /// including sessions started elsewhere, and stops using the session
     /// held when the call was made if that wallet granted it. A session a
@@ -511,6 +645,92 @@ impl GuardianClient {
         let now = Utc::now().timestamp().max(0) as u64;
         self.session
             .clear_if(|session| now + SESSION_EXPIRY_MARGIN_SECS >= session.info.expires_at);
+    }
+
+    /// Reserves the active session's next timestamp for `account_id` and signs
+    /// the request with that same session, in one step, so a session replaced
+    /// meanwhile cannot sign with a timestamp the other one reserved. Waits
+    /// while the timestamp would run too far ahead of the clock; `after_replay`
+    /// jumps it near that limit first. Returns the session public key,
+    /// signature and timestamp; `None` without an active session.
+    async fn sign_with_session(
+        &self,
+        account_id: &AccountId,
+        operation: SessionOperation,
+        request_payload: &AuthRequestPayload,
+        after_replay: bool,
+    ) -> Option<(String, String, i64)> {
+        let account_key = account_id.to_string();
+        if after_replay {
+            let offset_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    u64::from(elapsed.subsec_nanos()) % SESSION_REPLAY_JUMP_SPREAD_MS
+                });
+            let now_ms = Utc::now().timestamp_millis();
+            self.with_active_session_mut(|session| {
+                session
+                    .timestamps
+                    .jump(&account_key, now_ms, offset_ms as i64)
+            })?;
+        }
+        loop {
+            let now_ms = Utc::now().timestamp_millis();
+            let signed = self.with_active_session_mut(|session| {
+                session
+                    .timestamps
+                    .reserve(&account_key, now_ms)
+                    .map(|timestamp| {
+                        let envelope = SessionRequestEnvelope::new(
+                            SessionTransport::Grpc,
+                            operation,
+                            &AuthRequestMessage::new(
+                                *account_id,
+                                timestamp,
+                                request_payload.clone(),
+                            ),
+                        );
+                        (
+                            session.info.session_public_key.clone(),
+                            session.key.sign_bytes_hex(&envelope.to_bytes()),
+                            timestamp,
+                        )
+                    })
+            })?;
+            match signed {
+                Ok(signed) => return Some(signed),
+                Err(wait) => tokio::time::sleep(wait).await,
+            }
+        }
+    }
+
+    /// Waits for the active session's previous write to `account_id` to
+    /// finish; `None` without an active session.
+    pub(crate) async fn session_write_turn(&self, account_id: &AccountId) -> Option<WriteTurn> {
+        let account_id = account_id.to_string();
+        let (session_public_key, lock) = self.with_active_session_mut(|session| {
+            (
+                session.info.session_public_key.clone(),
+                session.writes.entry(account_id).or_default().clone(),
+            )
+        })?;
+        Some(WriteTurn {
+            session_public_key,
+            _guard: lock.lock_owned().await,
+        })
+    }
+
+    fn with_active_session_mut<T>(&self, f: impl FnOnce(&mut ActiveSession) -> T) -> Option<T> {
+        let now = Utc::now().timestamp().max(0) as u64;
+        let wallet = self.wallet().ok()?.commitment_hex();
+        self.session
+            .lock()
+            .as_mut()
+            .filter(|session| {
+                now + SESSION_EXPIRY_MARGIN_SECS < session.info.expires_at
+                    && session.info.signer_commitment.eq_ignore_ascii_case(&wallet)
+            })
+            .map(f)
     }
 
     /// Runs `f` on the active session: registered, not about to expire, and
@@ -573,6 +793,13 @@ impl GuardianClient {
     /// Pushes a delta (state change) to the GUARDIAN server.
     ///
     /// This makes the delta canonical and triggers the canonicalization workflow.
+    /// Signed by the delegated signer while a session is active: GUARDIAN
+    /// acknowledges a multisig delta only once its proposal carries enough
+    /// verified cosigner approvals, which the wallet signs. A GUARDIAN that
+    /// takes this route only from the wallet (an older release, or an account
+    /// without a multisig state) answers `wallet_signature_required`, and the
+    /// wallet signs the push again; the session stays in use for every other
+    /// route.
     pub async fn push_delta(
         &mut self,
         account_id: &AccountId,
@@ -589,11 +816,23 @@ impl GuardianClient {
             delta_payload: delta_payload_json,
         };
 
-        let inner = self
-            .send_with_replay_retry(account_id, message, async |client, request| {
-                client.push_delta(request).await
-            })
-            .await?;
+        let inner = match self
+            .send_allowing_session(
+                account_id,
+                SessionOperation::PushDelta,
+                message.clone(),
+                async |client, request| client.push_delta(request).await,
+            )
+            .await
+        {
+            Err(error) if error.is_wallet_signature_required() => {
+                self.send_with_replay_retry(account_id, message, async |client, request| {
+                    client.push_delta(request).await
+                })
+                .await?
+            }
+            result => result?,
+        };
 
         if !inner.success {
             return Err(ClientError::ServerError(inner.message.clone()));
@@ -614,9 +853,12 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.get_delta(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetDelta,
+                message,
+                async |client, request| client.get_delta(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -638,9 +880,12 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.get_delta_since(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetDeltaSince,
+                message,
+                async |client, request| client.get_delta_since(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -671,9 +916,12 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.get_delta_history(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetDeltaHistory,
+                message,
+                async |client, request| client.get_delta_history(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -690,9 +938,52 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.get_state(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetState,
+                message,
+                async |client, request| client.get_state(request).await,
+            )
+            .await?;
+
+        if !inner.success {
+            return Err(ClientError::ServerError(inner.message.clone()));
+        }
+
+        Ok(inner)
+    }
+
+    /// Retrieves the queue tail, the state a new delta or proposal must
+    /// build on, with the queued candidates that lead to it (issue #517).
+    /// Mirror of HTTP `GET /state/tail`.
+    ///
+    /// With nothing queued the tail is the canonical state and the queue is
+    /// empty. Otherwise it is the canonical state with every queued
+    /// candidate applied: it is not on chain until they land, and if one of
+    /// them never does, the tail is abandoned with it. `accepts_submissions`
+    /// is false while the queue would refuse anything built on the tail with
+    /// `conflict_pending_delta` (a full queue, which at the default depth of 1
+    /// is any queue; a tail that changes the signers or the guardian key; a
+    /// candidate a server before 0.19.0 queued under another label): wait for
+    /// the queue to drain instead of building. Each read replays the queue on
+    /// the server, so read it before building on the account and poll
+    /// [`Self::get_canonical_nonce`] instead. A server before 0.19.0 answers
+    /// `UNIMPLEMENTED`.
+    pub async fn get_state_tail(
+        &mut self,
+        account_id: &AccountId,
+    ) -> ClientResult<GetStateTailResponse> {
+        let message = GetStateTailRequest {
+            account_id: account_id.to_string(),
+        };
+
+        let inner = self
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetStateTail,
+                message,
+                async |client, request| client.get_state_tail(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -718,9 +1009,12 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.get_canonical_nonce(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetCanonicalNonce,
+                message,
+                async |client, request| client.get_canonical_nonce(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -791,15 +1085,75 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.push_delta_proposal(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::PushDeltaProposal,
+                message,
+                async |client, request| client.push_delta_proposal(request).await,
+            )
             .await?;
 
         if !inner.success {
             return Err(ClientError::ServerError(inner.message.clone()));
         }
 
+        Ok(inner)
+    }
+
+    /// Dry run of [`Self::push_delta_proposal`]: the same checks and proposal-creation policy
+    /// modules, without storing a proposal. A module refusal is the same typed error proposal
+    /// creation returns; `complete` is false when a module that opts out of dry runs was
+    /// skipped. Advisory: approval still decides.
+    pub async fn check_delta_proposal(
+        &mut self,
+        account_id: &AccountId,
+        nonce: u64,
+        delta_payload: impl serde::Serialize,
+    ) -> ClientResult<CheckDeltaProposalResponse> {
+        let message = CheckDeltaProposalRequest {
+            account_id: account_id.to_string(),
+            nonce,
+            delta_payload: serde_json::to_string(&delta_payload)?,
+        };
+        let payload = AuthRequestPayload::for_operation(
+            SignedOperation::CheckDeltaProposal,
+            &prost::Message::encode_to_vec(&message),
+        );
+        let inner = self
+            .send_with_replay_retry_as(
+                account_id,
+                message,
+                payload,
+                AuthMode::Session(SessionOperation::CheckDeltaProposal),
+                async |client, request| client.check_delta_proposal(request).await,
+            )
+            .await?;
+        if !inner.success {
+            return Err(ClientError::ServerError(inner.message.clone()));
+        }
+        Ok(inner)
+    }
+
+    /// The policy modules that apply to the account, as far as the Guardian's operator
+    /// discloses them, in evaluation order. `params` and `account_layer` are JSON objects.
+    pub async fn get_policies(
+        &mut self,
+        account_id: &AccountId,
+    ) -> ClientResult<GetPoliciesResponse> {
+        let message = GetPoliciesRequest {
+            account_id: account_id.to_string(),
+        };
+        let inner = self
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetPolicies,
+                message,
+                async |client, request| client.get_policies(request).await,
+            )
+            .await?;
+        if !inner.success {
+            return Err(ClientError::ServerError(inner.message.clone()));
+        }
         Ok(inner)
     }
 
@@ -813,9 +1167,12 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.get_delta_proposals(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetDeltaProposals,
+                message,
+                async |client, request| client.get_delta_proposals(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -837,9 +1194,12 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.get_delta_proposal(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetDeltaProposal,
+                message,
+                async |client, request| client.get_delta_proposal(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -865,9 +1225,12 @@ impl GuardianClient {
         };
 
         let inner = self
-            .send_allowing_session(account_id, message, async |client, request| {
-                client.sign_delta_proposal(request).await
-            })
+            .send_allowing_session(
+                account_id,
+                SessionOperation::SignDeltaProposal,
+                message,
+                async |client, request| client.sign_delta_proposal(request).await,
+            )
             .await?;
 
         if !inner.success {
@@ -888,18 +1251,24 @@ impl GuardianClient {
     /// a minute). Poll `get_delta` for the resolution; the returned
     /// `state` is `"pending"` or, when already resolved, `"abandoned"`.
     ///
-    /// `nonce` pins the exact candidate (learned from the delta feed).
-    /// The server refuses with `GUARDIAN_CANDIDATE_LANDED` when the
-    /// transaction actually landed. Retries are idempotent and preserve
-    /// the original request timestamp.
+    /// `nonce` pins the exact candidate (learned from the delta feed), and
+    /// `proposal_id` names its transaction: the summary's commitment
+    /// ([`tx_summary_commitment_hex`](crate::tx_summary_commitment_hex)),
+    /// which is the proposal id of a multisig proposal. A Guardian
+    /// execution can archive the delta and take its nonce; the abandon then
+    /// still answers for this transaction. The server refuses with
+    /// `GUARDIAN_CANDIDATE_LANDED` when the transaction actually landed.
+    /// Retries are idempotent and preserve the original request timestamp.
     pub async fn abandon_candidate(
         &mut self,
         account_id: &AccountId,
         nonce: u64,
+        proposal_id: &str,
     ) -> ClientResult<AbandonDeltaCandidateResponse> {
         let message = AbandonDeltaCandidateRequest {
             account_id: account_id.to_string(),
             nonce,
+            proposal_id: proposal_id.to_string(),
         };
 
         let inner = self
@@ -914,6 +1283,95 @@ impl GuardianClient {
 
         Ok(inner)
     }
+
+    /// Ask Guardian to prove and submit a threshold-met proposal. Returns once the request is
+    /// accepted; poll [`Self::get_delta_proposal_execution`] for the outcome. Repeating the
+    /// request while the execution runs returns it with `newly_accepted: false`.
+    ///
+    /// Signed by the session while one is active, as `guardian.ExecuteDeltaProposal`, so the
+    /// signature never authenticates a status read of the same proposal.
+    pub async fn execute_delta_proposal(
+        &mut self,
+        account_id: &AccountId,
+        proposal_id: &str,
+    ) -> ClientResult<ProposalExecution> {
+        let message = ExecuteDeltaProposalRequest {
+            account_id: account_id.to_string(),
+            proposal_id: proposal_id.to_string(),
+        };
+        let payload = AuthRequestPayload::for_operation(
+            SignedOperation::ExecuteDeltaProposal,
+            &prost::Message::encode_to_vec(&message),
+        );
+        let response = self
+            .send_with_replay_retry_as(
+                account_id,
+                message,
+                payload,
+                AuthMode::Session(SessionOperation::ExecuteDeltaProposal),
+                async |client, request| client.execute_delta_proposal(request).await,
+            )
+            .await?;
+        crate::execution::required(response.execution)
+    }
+
+    /// The latest execution attempt of a proposal.
+    pub async fn get_delta_proposal_execution(
+        &mut self,
+        account_id: &AccountId,
+        proposal_id: &str,
+    ) -> ClientResult<ProposalExecution> {
+        let message = GetDeltaProposalExecutionRequest {
+            account_id: account_id.to_string(),
+            proposal_id: proposal_id.to_string(),
+        };
+        let response = self
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetDeltaProposalExecution,
+                message,
+                async |client, request| client.get_delta_proposal_execution(request).await,
+            )
+            .await?;
+        crate::execution::required(response.execution)
+    }
+
+    /// The account's in-flight execution, if any. A finished execution is not in flight.
+    pub async fn get_current_execution(
+        &mut self,
+        account_id: &AccountId,
+    ) -> ClientResult<Option<ProposalExecution>> {
+        let message = GetCurrentExecutionRequest {
+            account_id: account_id.to_string(),
+        };
+        let response = self
+            .send_allowing_session(
+                account_id,
+                SessionOperation::GetCurrentExecution,
+                message,
+                async |client, request| client.get_current_execution(request).await,
+            )
+            .await?;
+        response
+            .execution
+            .map(ProposalExecution::try_from)
+            .transpose()
+    }
+}
+
+/// Refuses a server whose session creation response does not report the
+/// session request version this client signs. Such a server would reject
+/// every session request.
+fn check_session_request_policy(
+    response: &crate::proto::CreateSessionResponse,
+) -> ClientResult<()> {
+    if response.request_auth_version != u32::from(SESSION_REQUEST_VERSION) {
+        return Err(ClientError::UnsupportedAuthVersion(format!(
+            "Guardian reports session request version {}, this client signs version {}",
+            response.request_auth_version, SESSION_REQUEST_VERSION
+        )));
+    }
+    Ok(())
 }
 
 /// `max(now_ms, last + 1)`: the wall clock when it is ahead, otherwise one
@@ -1031,6 +1489,82 @@ mod tests {
             minted.len(),
             count,
             "timestamps must be unique across threads"
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_timestamp_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn equal_clock_readings_still_give_distinct_timestamps() {
+        let mut timestamps = SessionTimestamps::default();
+        assert_eq!(timestamps.reserve("0xa", NOW), Ok(NOW));
+        assert_eq!(timestamps.reserve("0xa", NOW), Ok(NOW + 1));
+        assert_eq!(timestamps.reserve("0xa", NOW + 10), Ok(NOW + 10));
+    }
+
+    #[test]
+    fn accounts_do_not_push_each_other_ahead() {
+        let mut timestamps = SessionTimestamps::default();
+        for _ in 0..500 {
+            timestamps.reserve("0xa", NOW).unwrap();
+        }
+        assert_eq!(timestamps.reserve("0xb", NOW), Ok(NOW));
+    }
+
+    #[test]
+    fn a_burst_waits_instead_of_running_ahead_of_the_clock() {
+        let mut timestamps = SessionTimestamps::default();
+        for offset in 0..=SESSION_TIMESTAMP_MAX_AHEAD_MS {
+            assert_eq!(timestamps.reserve("0xa", NOW), Ok(NOW + offset));
+        }
+        assert_eq!(
+            timestamps.reserve("0xa", NOW),
+            Err(Duration::from_millis(1)),
+            "the next one would be more than a second ahead"
+        );
+        assert_eq!(
+            timestamps.reserve("0xa", NOW + 1),
+            Ok(NOW + SESSION_TIMESTAMP_MAX_AHEAD_MS + 1)
+        );
+    }
+
+    #[test]
+    fn a_clock_stepping_back_restarts_from_the_clock_instead_of_waiting() {
+        let mut timestamps = SessionTimestamps::default();
+        assert_eq!(timestamps.reserve("0xa", NOW), Ok(NOW));
+        let corrected = NOW - 10 * 60 * 1000;
+        assert_eq!(timestamps.reserve("0xa", corrected), Ok(corrected));
+        assert_eq!(timestamps.reserve("0xa", corrected), Ok(corrected + 1));
+    }
+
+    #[test]
+    fn a_small_clock_step_back_is_waited_out() {
+        let mut timestamps = SessionTimestamps::default();
+        assert_eq!(timestamps.reserve("0xa", NOW), Ok(NOW));
+        assert_eq!(
+            timestamps.reserve("0xa", NOW - 2_000),
+            Err(Duration::from_millis(1_001))
+        );
+    }
+
+    #[test]
+    fn a_replay_rejection_jumps_the_next_timestamp_near_the_ahead_limit() {
+        let mut timestamps = SessionTimestamps::default();
+        assert_eq!(timestamps.reserve("0xa", NOW), Ok(NOW));
+        timestamps.jump("0xa", NOW, 150);
+        assert_eq!(
+            timestamps.reserve("0xa", NOW),
+            Ok(NOW + SESSION_TIMESTAMP_MAX_AHEAD_MS - 150)
+        );
+        assert_eq!(
+            timestamps.reserve("0xb", NOW),
+            Ok(NOW),
+            "other accounts unchanged"
         );
     }
 }

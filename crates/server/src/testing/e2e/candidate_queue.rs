@@ -49,6 +49,20 @@
 //! one, pinned to the tail; one labelled at or below the tail's nonce, or
 //! past the tail's nonce plus one (a timestamp, the TypeScript SDK's
 //! default through 0.18.0), is refused.
+//!
+//! `a_cosigner_builds_on_the_served_tail_while_a_candidate_is_queued`
+//! (issue #517): while device A's candidate is queued, cosigner B reads the
+//! tail, the real replay of the queue onto the canonical state, and proposes
+//! on it, naming it as the proposal's base. A base the queued candidate
+//! already claimed waits (409), an unknown one resyncs (400). Once the chain
+//! lands and the worker promotes, the tail is the canonical state again.
+//!
+//! `deltas_and_proposals_carry_the_nonce_they_leave_the_account_at` (issue
+//! #518): at every depth, from the head on, a delta labelled with any nonce
+//! but the one its real application leaves the account at, and a proposal
+//! labelled with any nonce but the account's next one, are refused with
+//! `invalid_delta` and store nothing; behind a queued candidate a mislabel
+//! is refused the same way rather than as a pending conflict.
 
 use std::sync::Arc;
 
@@ -66,9 +80,10 @@ use crate::metadata::auth::{Auth, Credentials};
 use crate::network::NetworkType;
 use crate::network::miden::MidenNetworkClient;
 use crate::services::{
-    AbandonCandidateParams, AbandonState, ConfigureAccountParams, PushDeltaParams,
-    PushDeltaProposalParams, abandon_candidate, configure_account, process_canonicalizations_now,
-    push_delta, push_delta_proposal,
+    AbandonCandidateParams, AbandonState, ConfigureAccountParams, GetStateTailParams,
+    PushDeltaParams, PushDeltaProposalParams, QueuedCandidate, StateTail, abandon_candidate,
+    configure_account, get_state_tail, process_canonicalizations_now, push_delta,
+    push_delta_proposal,
 };
 use crate::state::AppState;
 use crate::testing::fixtures;
@@ -119,6 +134,41 @@ fn proposal_payload(delta: &DeltaObject, description: &str) -> serde_json::Value
 }
 
 impl QueueSetup {
+    async fn tail(&mut self) -> StateTail {
+        let credentials = self.credentials();
+        get_state_tail(
+            &self.state,
+            GetStateTailParams {
+                account_id: self.account_id.clone(),
+                credentials,
+            },
+        )
+        .await
+        .expect("the tail is served")
+    }
+
+    async fn propose_on(
+        &mut self,
+        nonce: u64,
+        summary_of: &DeltaObject,
+        base_commitment: &str,
+    ) -> Result<DeltaObject, GuardianError> {
+        let mut delta_payload = proposal_payload(summary_of, "built on a named base");
+        delta_payload["base_commitment"] = serde_json::json!(base_commitment);
+        let credentials = self.credentials();
+        push_delta_proposal(
+            &self.state,
+            PushDeltaProposalParams {
+                account_id: self.account_id.clone(),
+                nonce,
+                delta_payload,
+                credentials,
+            },
+        )
+        .await
+        .map(|result| result.delta)
+    }
+
     fn credentials(&mut self) -> Credentials {
         self.next_timestamp += 1;
         falcon_credentials(
@@ -158,11 +208,28 @@ impl QueueSetup {
         }
     }
 
+    /// The queue fixtures raise the threshold as they apply, so the
+    /// authorizing proposal carries all three fixture approvals. It is
+    /// stored only for the duration of the push: these tests assert
+    /// over the proposal store, and rows this harness plants would
+    /// change what those assertions see.
     async fn push(&mut self, delta: DeltaObject) -> Result<DeltaObject, GuardianError> {
+        let authorization = crate::testing::helpers::store_authorizing_proposal(
+            &self.state,
+            &delta,
+            &[
+                crate::testing::helpers::fixture_secret_key_n(1),
+                crate::testing::helpers::fixture_secret_key_n(2),
+                crate::testing::helpers::fixture_secret_key_n(3),
+            ],
+        )
+        .await;
         let credentials = self.credentials();
-        push_delta(&self.state, PushDeltaParams { delta, credentials })
+        let result = push_delta(&self.state, PushDeltaParams { delta, credentials })
             .await
-            .map(|result| result.delta)
+            .map(|result| result.delta);
+        authorization.restore(&self.state).await;
+        result
     }
 
     async fn deltas(&self) -> Vec<DeltaObject> {
@@ -485,6 +552,7 @@ async fn abandoned_head_orphans_its_successor_and_the_chain_reconciles() {
         AbandonCandidateParams {
             account_id: setup.account_id.clone(),
             nonce: 1,
+            proposal_id: None,
             credentials: creds,
         },
     )
@@ -525,6 +593,7 @@ async fn abandoned_head_orphans_its_successor_and_the_chain_reconciles() {
         AbandonCandidateParams {
             account_id: setup.account_id.clone(),
             nonce: 1,
+            proposal_id: None,
             credentials: creds,
         },
     )
@@ -819,7 +888,8 @@ async fn proposal_must_extend_the_queue_by_exactly_one_nonce() {
 
     // At the tail's nonce (built on the canonical state), past the tail's
     // nonce plus one (a gap), and a timestamp label: none was derived from
-    // the tail, none is recorded.
+    // the tail, none is recorded. The first waits for the queue to drain
+    // (409); waiting fixes neither of the others (400, issue #518).
     for nonce in [1, 3, 1_790_941_600_874] {
         let creds = setup.credentials();
         let refused = push_delta_proposal(
@@ -833,10 +903,18 @@ async fn proposal_must_extend_the_queue_by_exactly_one_nonce() {
         )
         .await
         .expect_err("a proposal that does not extend the queue by one is refused");
-        assert!(
-            matches!(refused, GuardianError::ConflictPendingDelta),
-            "nonce {nonce}: expected ConflictPendingDelta, got {refused:?}"
-        );
+        if nonce == 1 {
+            assert!(
+                matches!(refused, GuardianError::ConflictPendingDelta),
+                "nonce {nonce}: expected ConflictPendingDelta, got {refused:?}"
+            );
+        } else {
+            assert!(
+                matches!(&refused, GuardianError::InvalidDelta(message)
+                    if message.contains("next nonce 2")),
+                "nonce {nonce}: expected InvalidDelta naming nonce 2, got {refused:?}"
+            );
+        }
     }
     assert!(
         setup
@@ -867,4 +945,300 @@ async fn proposal_must_extend_the_queue_by_exactly_one_nonce() {
         accepted.delta.prev_commitment, setup.expected_queue_commitments[0],
         "pinned to the tail"
     );
+}
+
+#[tokio::test]
+async fn a_cosigner_builds_on_the_served_tail_while_a_candidate_is_queued() {
+    let mut setup = queue_setup(4).await;
+    let tail_1 = setup.expected_queue_commitments[0].clone();
+    let tail_2 = setup.expected_queue_commitments[1].clone();
+    let canonical = setup.initial_commitment.clone();
+
+    // Nothing queued: the tail is the canonical state.
+    let tail = setup.tail().await;
+    assert_eq!(tail.state.commitment, canonical);
+    assert!(tail.queue.is_empty());
+    assert!(tail.accepts_submissions);
+
+    // Device A's delta is queued. `/state` still serves the canonical state;
+    // the tail is the replayed post-state, a real account at nonce 1.
+    setup
+        .push(setup.queue_delta(1))
+        .await
+        .expect("device A's delta is queued");
+    assert_eq!(setup.stored_commitment().await, canonical);
+    let tail = setup.tail().await;
+    assert_eq!(tail.state.commitment, tail_1);
+    let account = <miden_protocol::account::Account as guardian_shared::FromJson>::from_json(
+        &tail.state.state_json,
+    )
+    .expect("the tail is an account");
+    assert_eq!(
+        format!("0x{}", hex::encode(account.to_commitment().as_bytes())),
+        tail_1,
+        "the served state is the one its commitment names"
+    );
+    assert_eq!(account.nonce().as_canonical_u64(), 1);
+    assert_eq!(
+        tail.queue,
+        vec![QueuedCandidate {
+            nonce: 1,
+            prev_commitment: canonical.clone(),
+            new_commitment: tail_1.clone(),
+        }]
+    );
+    assert!(tail.accepts_submissions, "one candidate at depth four");
+
+    // Cosigner B built on what it read: the proposal is recorded on the tail.
+    let accepted = setup
+        .propose_on(2, &setup.queue_delta(2), &tail_1)
+        .await
+        .expect("a proposal built on the served tail is recorded");
+    assert_eq!(accepted.prev_commitment, tail_1, "pinned to the tail");
+
+    // A proposal built on the canonical state, which device A's candidate
+    // claimed, waits for the queue; one built on a state GUARDIAN does not
+    // know resyncs. Neither is stored, even at the right nonce.
+    let refused = setup
+        .propose_on(2, &setup.queue_delta(3), &canonical)
+        .await
+        .expect_err("the canonical state is claimed");
+    assert!(
+        matches!(refused, GuardianError::ConflictPendingDelta),
+        "{refused:?}"
+    );
+    let unknown = format!("0x{}", "5c".repeat(32));
+    let refused = setup
+        .propose_on(2, &setup.queue_delta(3), &unknown)
+        .await
+        .expect_err("an unknown base is refused");
+    assert!(
+        matches!(&refused, GuardianError::CommitmentMismatch { expected, actual }
+            if expected == &canonical && actual == &unknown),
+        "{refused:?}"
+    );
+    let pending = setup
+        .state
+        .storage
+        .pull_pending_proposals(&setup.account_id)
+        .await
+        .expect("proposals readable");
+    assert_eq!(pending.len(), 1, "only the proposal on the tail is stored");
+
+    // B's proposal executes behind A's: the tail moves with it.
+    setup
+        .push(setup.queue_delta(2))
+        .await
+        .expect("the proposal's delta queues behind A's");
+    let tail = setup.tail().await;
+    assert_eq!(tail.state.commitment, tail_2);
+    assert_eq!(
+        tail.queue
+            .iter()
+            .map(|candidate| (candidate.nonce, candidate.new_commitment.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(1, tail_1.as_str()), (2, tail_2.as_str())]
+    );
+    assert_eq!(tail.queue[1].prev_commitment, tail_1);
+
+    // Both land and promote: the tail is the canonical state again.
+    setup
+        .chain
+        .set_on_chain_commitment(&setup.account_id, &tail_2);
+    let pass = process_canonicalizations_now(&setup.state)
+        .await
+        .expect("worker pass succeeds");
+    assert_eq!(pass.failed_accounts, 0);
+    assert_eq!(setup.stored_commitment().await, tail_2);
+    let tail = setup.tail().await;
+    assert_eq!(tail.state.commitment, tail_2);
+    assert!(tail.queue.is_empty());
+}
+
+/// The served tail says whether the queue would take a submission built on
+/// it: at the default depth of 1 any queued candidate fills the queue, and at
+/// depth 2 the second one does. A proposal built on a tail that takes nothing
+/// is refused; once a promotion makes room, the same proposal on the same
+/// tail is recorded.
+#[tokio::test]
+async fn the_served_tail_says_whether_the_queue_takes_a_submission() {
+    let mut setup = queue_setup(1).await;
+    let tail_1 = setup.expected_queue_commitments[0].clone();
+    assert!(setup.tail().await.accepts_submissions, "nothing queued");
+    setup
+        .push(setup.queue_delta(1))
+        .await
+        .expect("the first delta is queued");
+    let tail = setup.tail().await;
+    assert_eq!(tail.state.commitment, tail_1);
+    assert!(
+        !tail.accepts_submissions,
+        "at depth 1 one candidate fills the queue"
+    );
+    let refused = setup
+        .propose_on(2, &setup.queue_delta(2), &tail_1)
+        .await
+        .expect_err("the queue is full");
+    assert!(
+        matches!(refused, GuardianError::ConflictPendingDelta),
+        "{refused:?}"
+    );
+
+    let mut setup = queue_setup(2).await;
+    let tail_1 = setup.expected_queue_commitments[0].clone();
+    let tail_2 = setup.expected_queue_commitments[1].clone();
+    setup
+        .push(setup.queue_delta(1))
+        .await
+        .expect("the first delta is queued");
+    assert!(setup.tail().await.accepts_submissions, "room for one more");
+    setup
+        .push(setup.queue_delta(2))
+        .await
+        .expect("the second delta is queued behind it");
+    let tail = setup.tail().await;
+    assert_eq!(tail.state.commitment, tail_2);
+    assert!(!tail.accepts_submissions, "two candidates fill depth 2");
+    let refused = setup
+        .propose_on(3, &setup.queue_delta(3), &tail_2)
+        .await
+        .expect_err("the queue is full");
+    assert!(
+        matches!(refused, GuardianError::ConflictPendingDelta),
+        "{refused:?}"
+    );
+
+    // The first lands and promotes: the tail stays, and there is room on it.
+    setup
+        .chain
+        .set_on_chain_commitment(&setup.account_id, &tail_1);
+    let pass = process_canonicalizations_now(&setup.state)
+        .await
+        .expect("worker pass succeeds");
+    assert_eq!(pass.failed_accounts, 0);
+    assert_eq!(setup.stored_commitment().await, tail_1);
+    let tail = setup.tail().await;
+    assert_eq!(tail.state.commitment, tail_2, "promotion keeps the tail");
+    assert!(tail.accepts_submissions);
+    let accepted = setup
+        .propose_on(3, &setup.queue_delta(3), &tail_2)
+        .await
+        .expect("recorded once the queue has room");
+    assert_eq!(accepted.prev_commitment, tail_2);
+}
+
+#[tokio::test]
+async fn deltas_and_proposals_carry_the_nonce_they_leave_the_account_at() {
+    // The default depth: the head is where every account starts.
+    let mut setup = queue_setup(1).await;
+    assert_eq!(
+        setup
+            .state
+            .storage
+            .pull_state(&setup.account_id)
+            .await
+            .expect("state readable")
+            .nonce,
+        Some(0),
+        "the registered state stores its account nonce"
+    );
+
+    // A delta that leaves the account at nonce 1, labelled otherwise: the
+    // base's own nonce, a gap, a timestamp, and labels Postgres would store
+    // as negative. None is stored, and nothing is queued.
+    for label in [0, 2, 1_790_941_600_874, i64::MAX as u64 + 1, u64::MAX] {
+        let mut delta = setup.queue_delta(1);
+        delta.nonce = label;
+        let refused = setup
+            .push(delta)
+            .await
+            .expect_err("a mislabelled head delta is refused");
+        assert!(
+            matches!(&refused, GuardianError::InvalidDelta(message)
+                if message.contains(&format!("delta nonce {label} "))
+                    && message.contains("account nonce 1 ")),
+            "label {label}: expected InvalidDelta naming nonce 1, got {refused:?}"
+        );
+    }
+    assert!(setup.deltas().await.is_empty(), "no delta row is written");
+    assert!(!setup.has_pending_candidate().await, "nothing is queued");
+
+    // A proposal on the head under any label but the next nonce is refused
+    // before anyone signs it; the next nonce is recorded on the head.
+    for nonce in [0, 2, 1_790_941_600_874] {
+        let creds = setup.credentials();
+        let refused = push_delta_proposal(
+            &setup.state,
+            PushDeltaProposalParams {
+                account_id: setup.account_id.clone(),
+                nonce,
+                delta_payload: proposal_payload(&setup.queue_delta(1), "mislabelled"),
+                credentials: creds,
+            },
+        )
+        .await
+        .expect_err("a mislabelled head proposal is refused");
+        assert!(
+            matches!(&refused, GuardianError::InvalidDelta(message)
+                if message.contains("next nonce 1")),
+            "nonce {nonce}: expected InvalidDelta naming nonce 1, got {refused:?}"
+        );
+    }
+    assert!(
+        setup
+            .state
+            .storage
+            .pull_pending_proposals(&setup.account_id)
+            .await
+            .expect("proposals readable")
+            .is_empty(),
+        "nothing is stored for cosigners to sign"
+    );
+    let creds = setup.credentials();
+    let recorded = push_delta_proposal(
+        &setup.state,
+        PushDeltaProposalParams {
+            account_id: setup.account_id.clone(),
+            nonce: 1,
+            delta_payload: proposal_payload(&setup.queue_delta(1), "the next nonce"),
+            credentials: creds,
+        },
+    )
+    .await
+    .expect("the next nonce is recorded");
+    assert_eq!(recorded.delta.prev_commitment, setup.initial_commitment);
+
+    // The correctly labelled delta is admitted at the head.
+    let head = setup
+        .push(setup.queue_delta(1))
+        .await
+        .expect("the nonce the delta leaves the account at is admitted");
+    assert_eq!(head.nonce, 1);
+    assert_eq!(
+        head.new_commitment.as_deref(),
+        Some(setup.expected_queue_commitments[0].as_str())
+    );
+
+    // Behind a queued candidate a mislabel is refused as invalid as well,
+    // not as a conflict the client would wait out.
+    let mut deep = queue_setup(4).await;
+    deep.push(deep.queue_delta(1))
+        .await
+        .expect("the head is queued");
+    let mut successor = deep.queue_delta(2);
+    successor.nonce = 1_790_941_600_874;
+    let refused = deep
+        .push(successor)
+        .await
+        .expect_err("a mislabelled successor is refused");
+    assert!(
+        matches!(&refused, GuardianError::InvalidDelta(message)
+            if message.contains("account nonce 2 ")),
+        "expected InvalidDelta naming nonce 2, got {refused:?}"
+    );
+    let chained = deep
+        .push(deep.queue_delta(2))
+        .await
+        .expect("the correctly labelled successor is admitted");
+    assert_eq!(chained.nonce, 2);
 }

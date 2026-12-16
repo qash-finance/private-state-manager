@@ -4,6 +4,7 @@ mod auth_args;
 mod builder;
 mod configuration;
 mod consume;
+mod expiration;
 mod guardian;
 mod payment;
 
@@ -12,16 +13,24 @@ pub use auth_args::{
     proposal_auth_args, proposer_auth_args, summary_approval_expiration_block_num, summary_salt,
     synced_fee_faucet_id,
 };
-pub use builder::{ProposalBuilder, ProposalOptions};
+pub(crate) use builder::ProposalDraft;
+pub use builder::{ProposalBuilder, ProposalCheck, ProposalOptions};
 pub use configuration::{
     build_update_procedure_threshold_transaction_request, build_update_signers_transaction_request,
 };
-pub(crate) use consume::ensure_notes_authenticated;
-pub use consume::{
-    build_consume_notes_transaction_request, build_consume_notes_transaction_request_from_notes,
+pub use consume::build_consume_notes_transaction_request_from_notes;
+#[cfg(feature = "legacy-consume-notes")]
+pub(crate) use consume::fetch_notes_from_store;
+pub(crate) use consume::{
+    build_pinned_consume_notes_transaction_request, ensure_notes_authenticated,
+};
+pub(crate) use expiration::expiration_instructions;
+pub use expiration::{
+    GUARDIAN_EXECUTABLE_APPROVAL_EXPIRATION_DELTA, GUARDIAN_EXECUTABLE_TX_EXPIRATION_DELTA,
+    ProposalExecutionMode, summary_expiration_delta,
 };
 pub use guardian::build_update_guardian_transaction_request;
-pub use payment::build_p2id_transaction_request;
+pub use payment::{build_p2id_transaction_request, build_p2id_transaction_request_with_expiration};
 
 use miden_client::ClientError;
 use miden_client::transaction::{TransactionExecutorError, TransactionRequest, TransactionSummary};
@@ -217,7 +226,6 @@ mod tests {
 
     mod declared_bound_block {
         use miden_client::transaction::TransactionRequestBuilder;
-        use miden_protocol::crypto::SequentialCommit;
         use miden_standards::account::auth::MultisigAuthArgs;
 
         use super::super::{TransactionRequestBuilderExt, declared_bound_block};
@@ -245,11 +253,8 @@ mod tests {
         /// bound block. Refused by name instead of failing inside the VM.
         #[test]
         fn a_request_that_binds_a_block_without_declaring_it_is_refused() {
-            let auth_args = auth_args();
-            let commitment = auth_args.to_commitment();
             let request = TransactionRequestBuilder::new()
-                .auth_arg(commitment)
-                .extend_advice_map([(commitment, auth_args.to_elements())])
+                .auth_args(&auth_args())
                 .build()
                 .expect("request builds");
 

@@ -17,6 +17,9 @@ use crate::testing::helpers::{
     IntegrationMockNetworkClient, TestEcdsaSigner, TestSigner, create_router,
     create_test_app_state, fixture_signer, load_fixture_account, load_fixture_delta,
 };
+use guardian_shared::session_request::{
+    SessionOperation, SessionRequestEnvelope, SessionTransport,
+};
 
 use axum::{
     body::{Body, to_bytes},
@@ -24,7 +27,7 @@ use axum::{
 };
 use guardian_shared::auth_request_eip712::session_digest;
 use guardian_shared::auth_request_message::AuthRequestMessage;
-use guardian_shared::auth_request_payload::AuthRequestPayload;
+use guardian_shared::auth_request_payload::{AuthRequestPayload, SignedOperation};
 use guardian_shared::session_key::SessionKey;
 use guardian_shared::{FromJson, SignatureScheme};
 use miden_protocol::Word;
@@ -114,26 +117,65 @@ async fn falcon_session_for(
     let (status, body) = post_session(app, &input.body(&session_key, "falcon", &signature)).await;
     assert_eq!(status, StatusCode::OK, "create session: {body}");
     assert_eq!(body["signer_commitment"], signer.commitment_hex);
+    assert_eq!(body["request_auth_version"], 2, "{body}");
+    assert!(body.get("read_replay_policy").is_none(), "{body}");
     session_key
 }
 
-/// A request signed by the session key over `message`.
+/// The operation a session signs for `method uri`, or `None` for a route
+/// sessions may not use.
+fn http_operation(method: &str, uri: &str) -> Option<SessionOperation> {
+    let path = uri.split('?').next().unwrap_or(uri);
+    Some(match (method, path) {
+        ("GET", "/state") => SessionOperation::GetState,
+        ("GET", "/state/nonce") => SessionOperation::GetCanonicalNonce,
+        ("GET", "/state/tail") => SessionOperation::GetStateTail,
+        ("GET", "/delta") => SessionOperation::GetDelta,
+        ("GET", "/delta/since") => SessionOperation::GetDeltaSince,
+        ("GET", "/delta/history") => SessionOperation::GetDeltaHistory,
+        ("GET", "/delta/proposal") => SessionOperation::GetDeltaProposals,
+        ("GET", "/delta/proposal/single") => SessionOperation::GetDeltaProposal,
+        ("POST", "/delta") => SessionOperation::PushDelta,
+        ("POST", "/delta/proposal") => SessionOperation::PushDeltaProposal,
+        ("PUT", "/delta/proposal") => SessionOperation::SignDeltaProposal,
+        ("POST", "/delta/proposal/execution") => SessionOperation::ExecuteDeltaProposal,
+        ("GET", "/delta/proposal/execution") => SessionOperation::GetDeltaProposalExecution,
+        ("GET", "/delta/execution/current") => SessionOperation::GetCurrentExecution,
+        ("GET", "/policies") => SessionOperation::GetPolicies,
+        ("POST", "/delta/proposal/check") => SessionOperation::CheckDeltaProposal,
+        _ => return None,
+    })
+}
+
+/// A request signed by the session key: over the version 2 envelope of
+/// `request_word` on a session route, over `request_word` itself elsewhere.
 fn signed_by_session(
     method: &str,
     uri: &str,
     session_key: &SessionKey,
-    message: Word,
+    request_word: Word,
     timestamp: i64,
     body: Body,
 ) -> Request<Body> {
+    let signature = match http_operation(method, uri) {
+        Some(operation) => session_key.sign_bytes_hex(
+            &SessionRequestEnvelope::from_request_word(
+                SessionTransport::Http,
+                operation,
+                request_word,
+            )
+            .to_bytes(),
+        ),
+        None => session_key.sign_hex(request_word),
+    };
     Request::builder()
         .uri(uri)
         .method(method)
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-pubkey", session_key.public_key_hex())
-        .header("x-signature", session_key.sign_hex(message))
+        .header("x-signature", signature)
         .header("x-timestamp", timestamp.to_string())
-        .header("x-auth-format", "session")
+        .header("x-auth-format", "session-v2")
         .body(body)
         .unwrap()
 }
@@ -318,6 +360,11 @@ async fn test_status_advertises_sessions() {
     let (status, body) = send(&app, status_request()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["sessions"]["max_ttl_seconds"], MAX_TTL_SECONDS);
+    assert_eq!(body["sessions"]["request_auth_version"], 2);
+    assert_eq!(
+        body["sessions"],
+        serde_json::json!({ "max_ttl_seconds": MAX_TTL_SECONDS, "request_auth_version": 2 })
+    );
 
     // Sessions are always on; the default maximum lifetime is 8 hours.
     let default_app = create_router(create_test_app_state().await);
@@ -457,6 +504,292 @@ async fn test_session_signature_is_bound_to_the_request() {
 }
 
 #[tokio::test]
+async fn test_session_signature_is_bound_to_its_operation() {
+    let (app, state, signer, account_id_hex) = configured_account().await;
+    let session_key = falcon_session(&app, &state, &signer).await;
+    let timestamp = now_ms();
+    let message = request_word(
+        &account_id_hex,
+        timestamp,
+        &json!({ "account_id": account_id_hex }),
+    );
+    let signed_for_state = session_key.sign_bytes_hex(
+        &SessionRequestEnvelope::from_request_word(
+            SessionTransport::Http,
+            SessionOperation::GetState,
+            message,
+        )
+        .to_bytes(),
+    );
+    let presented_on = |uri: String, transport_signature: &str| {
+        Request::builder()
+            .uri(uri)
+            .method("GET")
+            .header("x-pubkey", session_key.public_key_hex())
+            .header("x-signature", transport_signature)
+            .header("x-timestamp", timestamp.to_string())
+            .header("x-auth-format", "session-v2")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let response = send(
+        &app,
+        presented_on(
+            format!("/state/nonce?account_id={account_id_hex}"),
+            &signed_for_state,
+        ),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "a GetState signature on /state/nonce, same payload",
+    );
+
+    let response = send(
+        &app,
+        presented_on(
+            format!("/state/tail?account_id={account_id_hex}"),
+            &signed_for_state,
+        ),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "a GetState signature on /state/tail, same payload",
+    );
+
+    let signed_for_grpc = session_key.sign_bytes_hex(
+        &SessionRequestEnvelope::from_request_word(
+            SessionTransport::Grpc,
+            SessionOperation::GetState,
+            message,
+        )
+        .to_bytes(),
+    );
+    let response = send(
+        &app,
+        presented_on(
+            format!("/state?account_id={account_id_hex}"),
+            &signed_for_grpc,
+        ),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "a gRPC signature over HTTP",
+    );
+
+    let (status, body) = send(
+        &app,
+        presented_on(
+            format!("/state?account_id={account_id_hex}"),
+            &signed_for_state,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "its own operation: {body}");
+}
+
+#[tokio::test]
+async fn test_version_1_session_requests_are_refused_as_unsupported() {
+    let (app, state, signer, account_id_hex) = configured_account().await;
+    let session_key = falcon_session(&app, &state, &signer).await;
+    let timestamp = now_ms();
+    let message = request_word(
+        &account_id_hex,
+        timestamp,
+        &json!({ "account_id": account_id_hex }),
+    );
+    let response = send(
+        &app,
+        Request::builder()
+            .uri(format!("/state?account_id={account_id_hex}"))
+            .method("GET")
+            .header("x-pubkey", session_key.public_key_hex())
+            .header("x-signature", session_key.sign_hex(message))
+            .header("x-timestamp", timestamp.to_string())
+            .header("x-auth-format", "session")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::BAD_REQUEST,
+        "unsupported_auth_version",
+        "version 1 session request",
+    );
+    assert_eq!(response.1["meta"]["retryable"], false, "{}", response.1);
+}
+
+/// `GET {path}?account_id=...` signed by the session key at `timestamp`, as
+/// a request to send more than once.
+fn session_read_request(
+    session_key: &SessionKey,
+    path: &str,
+    account_id_hex: &str,
+    timestamp: i64,
+) -> Request<Body> {
+    signed_by_session(
+        "GET",
+        &format!("{path}?account_id={account_id_hex}"),
+        session_key,
+        request_word(
+            account_id_hex,
+            timestamp,
+            &json!({ "account_id": account_id_hex }),
+        ),
+        timestamp,
+        Body::empty(),
+    )
+}
+
+#[tokio::test]
+async fn test_unique_reads_accept_equal_and_reversed_timestamps_and_refuse_copies() {
+    let (app, state, signer, account_id_hex) = configured_account().await;
+    let session_key = falcon_session(&app, &state, &signer).await;
+
+    let now = now_ms();
+    for (path, timestamp) in [
+        ("/state", now),
+        ("/state/nonce", now),
+        ("/delta/proposal", now),
+        ("/state", now - 1_000),
+    ] {
+        let (status, body) = send(
+            &app,
+            session_read_request(&session_key, path, &account_id_hex, timestamp),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path} at {timestamp}: {body}");
+    }
+
+    let copy = || session_read_request(&session_key, "/state", &account_id_hex, now);
+    assert_error(
+        &send(&app, copy()).await,
+        StatusCode::UNAUTHORIZED,
+        "authentication_replay",
+        "a copy of an admitted read",
+    );
+    state
+        .miden_sessions
+        .read_records()
+        .maintain(now_ms(), crate::session::READ_RECORD_RETAIN_MS, 0)
+        .await
+        .unwrap();
+    assert_error(
+        &send(&app, copy()).await,
+        StatusCode::UNAUTHORIZED,
+        "authentication_replay",
+        "still refused after maintenance",
+    );
+}
+
+#[tokio::test]
+async fn test_nonce_polls_are_accepted_repeatedly_inside_their_window() {
+    use crate::metadata::auth::{SESSION_NONCE_FUTURE_MS, SESSION_READ_SKEW_MS};
+
+    let mut state = with_max_ttl(create_test_app_state().await);
+    state.clock = Arc::new(MockClock::new(chrono::Utc::now()));
+    let (app, state, signer, account_id_hex) = configured_account_with(state).await;
+    let session_key = falcon_session(&app, &state, &signer).await;
+    let now = state.clock.now().timestamp_millis();
+
+    let poll =
+        |timestamp| session_read_request(&session_key, "/state/nonce", &account_id_hex, timestamp);
+    for attempt in 0..3 {
+        let (status, body) = send(&app, poll(now)).await;
+        assert_eq!(status, StatusCode::OK, "copy {attempt} of one poll: {body}");
+    }
+    for timestamp in [now - SESSION_READ_SKEW_MS, now + SESSION_NONCE_FUTURE_MS] {
+        let (status, body) = send(&app, poll(timestamp)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "at the window edge {timestamp}: {body}"
+        );
+    }
+    for timestamp in [
+        now - SESSION_READ_SKEW_MS - 1,
+        now + SESSION_NONCE_FUTURE_MS + 1,
+    ] {
+        assert_error(
+            &send(&app, poll(timestamp)).await,
+            StatusCode::UNAUTHORIZED,
+            "timestamp_out_of_window",
+            "outside the nonce poll window",
+        );
+    }
+
+    let ahead = now + SESSION_NONCE_FUTURE_MS + 1;
+    let (status, body) = send(
+        &app,
+        session_read_request(&session_key, "/state", &account_id_hex, ahead),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "other reads keep their window: {body}"
+    );
+    assert_error(
+        &send(
+            &app,
+            session_read_request(&session_key, "/state", &account_id_hex, ahead),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+        "authentication_replay",
+        "other reads are still admitted once",
+    );
+
+    let message = request_word(
+        &account_id_hex,
+        now,
+        &json!({ "account_id": account_id_hex }),
+    );
+    let signed_for_nonce = session_key.sign_bytes_hex(
+        &SessionRequestEnvelope::from_request_word(
+            SessionTransport::Http,
+            SessionOperation::GetCanonicalNonce,
+            message,
+        )
+        .to_bytes(),
+    );
+    let nonce_signature_on_state = Request::builder()
+        .uri(format!("/state?account_id={account_id_hex}"))
+        .method("GET")
+        .header("x-pubkey", session_key.public_key_hex())
+        .header("x-signature", &signed_for_nonce)
+        .header("x-timestamp", now.to_string())
+        .header("x-auth-format", "session-v2")
+        .body(Body::empty())
+        .unwrap();
+    assert_error(
+        &send(&app, nonce_signature_on_state).await,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "a nonce poll signature on /state",
+    );
+
+    let (status, _) = logout(&app, &session_key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_error(
+        &send(&app, poll(now)).await,
+        StatusCode::UNAUTHORIZED,
+        "session_revoked",
+        "a copy of a poll after logout",
+    );
+}
+
+#[tokio::test]
 async fn test_unregistered_session_key_is_rejected() {
     let (app, _state, _signer, account_id_hex) = configured_account().await;
     let response = session_get(&app, &SessionKey::generate(), &account_id_hex).await;
@@ -527,6 +860,123 @@ async fn test_removed_signer_loses_access_until_added_back() {
     assert_eq!(status, StatusCode::OK, "re-added signer: {body}");
 }
 
+/// The dry-run check takes proposal creation's body, so a session signature made for one must
+/// not pass on the other, and the check is admitted once, as a read.
+#[tokio::test]
+async fn test_a_proposal_check_is_bound_to_its_own_operation_and_admitted_once() {
+    let (app, state, signer, account_id_hex) = configured_account().await;
+    let session_key = falcon_session(&app, &state, &signer).await;
+    let body = proposal_body(&account_id_hex, &signer);
+    let timestamp = now_ms();
+    let creation = request_word(&account_id_hex, timestamp, &body);
+    let message = AuthRequestMessage::from_account_id_hex(
+        &account_id_hex,
+        timestamp,
+        AuthRequestPayload::for_operation_json_value(SignedOperation::CheckDeltaProposal, &body)
+            .unwrap(),
+    )
+    .unwrap()
+    .to_word();
+    let signed_for = |operation, word| {
+        session_key.sign_bytes_hex(
+            &SessionRequestEnvelope::from_request_word(SessionTransport::Http, operation, word)
+                .to_bytes(),
+        )
+    };
+    let check = |signature: &str| {
+        Request::builder()
+            .uri("/delta/proposal/check")
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-pubkey", session_key.public_key_hex())
+            .header("x-signature", signature)
+            .header("x-timestamp", timestamp.to_string())
+            .header("x-auth-format", "session-v2")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let response = send(
+        &app,
+        check(&signed_for(SessionOperation::PushDeltaProposal, creation)),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "a proposal creation signature on the check",
+    );
+
+    let signature = signed_for(SessionOperation::CheckDeltaProposal, message);
+    let (status, checked) = send(&app, check(&signature)).await;
+    assert_eq!(status, StatusCode::OK, "its own operation: {checked}");
+    assert_eq!(checked["allowed"], true, "{checked}");
+
+    let response = send(&app, check(&signature)).await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_replay",
+        "the same check sent again",
+    );
+}
+
+/// A wallet signature binds the payload but not the route, so the check's payload is tagged:
+/// a wallet-signed check is not a valid proposal creation, nor the reverse.
+#[tokio::test]
+async fn test_a_wallet_signed_check_cannot_create_a_proposal_or_the_reverse() {
+    let (app, _state, signer, account_id_hex) = configured_account().await;
+    let body = proposal_body(&account_id_hex, &signer);
+    let wallet_post = |path: &str, payload: AuthRequestPayload, timestamp: i64| {
+        let (signature, _) =
+            signer.sign_with_timestamp_and_request(&account_id_hex, timestamp, &payload);
+        Request::builder()
+            .uri(path)
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-pubkey", &signer.pubkey_hex)
+            .header("x-signature", signature)
+            .header("x-timestamp", timestamp.to_string())
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let as_check =
+        AuthRequestPayload::for_operation_json_value(SignedOperation::CheckDeltaProposal, &body)
+            .unwrap();
+    let as_creation = AuthRequestPayload::from_json_serializable(&body).unwrap();
+    let start = now_ms();
+
+    let response = send(
+        &app,
+        wallet_post("/delta/proposal", as_check.clone(), start),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "a check signature on proposal creation",
+    );
+    let response = send(
+        &app,
+        wallet_post("/delta/proposal/check", as_creation, start + 1),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "a creation signature on the check",
+    );
+    let (status, checked) = send(
+        &app,
+        wallet_post("/delta/proposal/check", as_check, start + 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+}
+
 #[tokio::test]
 async fn test_proposals_are_created_and_signed_through_a_session() {
     let (app, state, signer, account_id_hex) = configured_account().await;
@@ -590,6 +1040,45 @@ async fn test_proposals_are_created_and_signed_through_a_session() {
     assert_eq!(status, StatusCode::OK, "wallet approval: {body}");
 }
 
+/// A session may request Guardian execution: the request, signed as
+/// `guardian.ExecuteDeltaProposal`, reaches the execution checks past authentication.
+#[tokio::test]
+async fn test_a_session_requests_execution() {
+    let (app, state, signer, account_id_hex) = configured_account().await;
+    let session_key = falcon_session(&app, &state, &signer).await;
+    let body = json!({
+        "account_id": account_id_hex,
+        "proposal_id": format!("0x{}", "e".repeat(64))
+    });
+    let timestamp = now_ms();
+    let word = AuthRequestMessage::from_account_id_hex(
+        &account_id_hex,
+        timestamp,
+        AuthRequestPayload::for_operation_json_value(SignedOperation::ExecuteDeltaProposal, &body)
+            .unwrap(),
+    )
+    .unwrap()
+    .to_word();
+    let response = send(
+        &app,
+        signed_by_session(
+            "POST",
+            "/delta/proposal/execution",
+            &session_key,
+            word,
+            timestamp,
+            Body::from(body.to_string()),
+        ),
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::CONFLICT,
+        "GUARDIAN_PROVING_UNAVAILABLE",
+        "execution",
+    );
+}
+
 #[tokio::test]
 async fn test_wallet_only_routes_reject_the_session() {
     let (app, state, signer, account_id_hex) = configured_account().await;
@@ -598,7 +1087,6 @@ async fn test_wallet_only_routes_reject_the_session() {
 
     // Account routes: the delegated signature verifies, then the route refuses it.
     let posts = [
-        ("/delta", load_fixture_delta(1)),
         (
             "/delta/candidate/abandon",
             json!({ "account_id": account_id_hex, "nonce": 1 }),
@@ -716,13 +1204,10 @@ async fn test_wallet_only_routes_answer_before_the_grant_checks() {
         )
         .await
         .unwrap();
-    let posts = [
-        ("/delta", load_fixture_delta(1)),
-        (
-            "/delta/candidate/abandon",
-            json!({ "account_id": account_id_hex, "nonce": 1 }),
-        ),
-    ];
+    let posts = [(
+        "/delta/candidate/abandon",
+        json!({ "account_id": account_id_hex, "nonce": 1 }),
+    )];
     for (name, session_key) in [
         ("signer does not cosign the account", &not_a_cosigner),
         ("grant names a rotated Guardian key", &rotated_key),
@@ -742,13 +1227,118 @@ async fn test_wallet_only_routes_answer_before_the_grant_checks() {
     let ended = falcon_session(&app, &state, &signer).await;
     let (status, body) = logout(&app, &ended).await;
     assert_eq!(status, StatusCode::OK, "logout: {body}");
-    let response =
-        session_send_json(&app, &ended, "POST", "/delta", &account_id_hex, &posts[0].1).await;
+    let response = session_send_json(
+        &app,
+        &ended,
+        "POST",
+        posts[0].0,
+        &account_id_hex,
+        &posts[0].1,
+    )
+    .await;
     assert_error(
         &response,
         StatusCode::UNAUTHORIZED,
         "session_revoked",
         "ended session on a wallet-only route",
+    );
+}
+
+/// FR-009: `POST /delta` accepts the session on a multisig account, whose
+/// push gate then refuses a delta without enough verified approvals; a
+/// forged delegated signature still fails authentication.
+#[tokio::test]
+async fn test_session_push_reaches_the_multisig_gate() {
+    let (app, state, signer, account_id_hex) = configured_account().await;
+    let session_key = falcon_session(&app, &state, &signer).await;
+    let delta = load_fixture_delta(1);
+
+    let response = session_send_json(
+        &app,
+        &session_key,
+        "POST",
+        "/delta",
+        &account_id_hex,
+        &delta,
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::BAD_REQUEST,
+        "insufficient_signatures",
+        "session push without approvals",
+    );
+
+    let forged = SessionKey::generate();
+    let response =
+        session_send_json(&app, &forged, "POST", "/delta", &account_id_hex, &delta).await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "forged session push",
+    );
+}
+
+/// A session push runs the grant checks of every session-eligible route: a
+/// signer that does not cosign the account is `authorization_failed`, a grant
+/// naming a rotated Guardian key `authentication_failed`.
+#[tokio::test]
+async fn test_session_push_runs_the_grant_checks() {
+    let (app, state, signer, account_id_hex) = configured_account().await;
+    let now = state.clock.now();
+    let secs = now.timestamp() as u64;
+    let outsider = TestSigner::new();
+    seed_cosigner(&state, &outsider.commitment_hex, SignatureScheme::Falcon).await;
+    let not_a_cosigner = falcon_session(&app, &state, &outsider).await;
+    let rotated_key = SessionKey::generate();
+    state
+        .miden_sessions
+        .register(
+            &rotated_key.public_key(),
+            MidenSession {
+                signer_commitment: signer.commitment_hex.clone(),
+                origin: String::new(),
+                guardian_commitment: format!("0x{}", "11".repeat(32)),
+                network: state.dashboard.environment().to_string(),
+            },
+            secs,
+            secs + 600,
+            now,
+        )
+        .await
+        .unwrap();
+    let delta = load_fixture_delta(1);
+
+    let response = session_send_json(
+        &app,
+        &not_a_cosigner,
+        "POST",
+        "/delta",
+        &account_id_hex,
+        &delta,
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::FORBIDDEN,
+        "authorization_failed",
+        "signer does not cosign the account",
+    );
+    let response = session_send_json(
+        &app,
+        &rotated_key,
+        "POST",
+        "/delta",
+        &account_id_hex,
+        &delta,
+    )
+    .await;
+    assert_error(
+        &response,
+        StatusCode::UNAUTHORIZED,
+        "authentication_failed",
+        "grant names a rotated Guardian key",
     );
 }
 
@@ -762,6 +1352,7 @@ async fn test_every_session_eligible_read_accepts_the_session() {
     let reads = [
         ("/state", json!({ "account_id": account_id_hex })),
         ("/state/nonce", json!({ "account_id": account_id_hex })),
+        ("/state/tail", json!({ "account_id": account_id_hex })),
         (
             "/delta",
             json!({ "account_id": account_id_hex, "nonce": 1 }),
@@ -776,6 +1367,15 @@ async fn test_every_session_eligible_read_accepts_the_session() {
             "/delta/proposal/single",
             json!({ "account_id": account_id_hex, "commitment": commitment }),
         ),
+        (
+            "/delta/proposal/execution",
+            json!({ "account_id": account_id_hex, "proposal_id": commitment }),
+        ),
+        (
+            "/delta/execution/current",
+            json!({ "account_id": account_id_hex }),
+        ),
+        ("/policies", json!({ "account_id": account_id_hex })),
     ];
     let start = now_ms();
     for (offset, (path, query)) in (0..).zip(&reads) {
@@ -815,7 +1415,6 @@ async fn test_forged_session_credentials_on_wallet_only_routes_fail_authenticati
     let forged = SessionKey::generate();
     let (_account_id, _, initial_state) = load_fixture_account();
     let posts = [
-        ("/delta", load_fixture_delta(1)),
         (
             "/delta/candidate/abandon",
             json!({ "account_id": account_id_hex, "nonce": 1 }),
@@ -1480,10 +2079,10 @@ async fn test_session_cannot_lock_the_wallet_out() {
     let (app, state, signer, account_id_hex) = configured_account_with(state).await;
     let session_key = falcon_session(&app, &state, &signer).await;
 
-    // A stolen session stamps its requests at the edge of the skew window;
-    // the frozen clock keeps that edge exact.
+    // A stolen session stamps its reads at the edge of the session read
+    // window; the frozen clock keeps that edge exact.
     let now = state.clock.now().timestamp_millis();
-    let ahead = now + 299_000;
+    let ahead = now + crate::metadata::auth::SESSION_READ_SKEW_MS - 1_000;
     let (status, body) =
         session_get_with(&app, &session_key, "/state", &account_id_hex, ahead).await;
     assert_eq!(status, StatusCode::OK, "{body}");

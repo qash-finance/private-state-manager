@@ -23,6 +23,7 @@ use serde_json::Value;
 use crate::delta_object::DeltaObject;
 use crate::error::{GuardianError, Result};
 use crate::network::{AuthBinding, ReconstructError};
+use crate::services::get_canonical_nonce::canonical_account_nonce;
 use crate::state::AppState;
 use crate::state_object::StateObject;
 use crate::storage::{
@@ -52,6 +53,24 @@ pub struct ChainTail {
     /// Nonce of the newest queued candidate; `None` when the queue is
     /// empty (the canonical state is the tail).
     pub nonce: Option<u64>,
+    /// The account nonce the replay left the tail state at; `None` when the
+    /// queue is empty or the network has no account nonces.
+    pub account_nonce: Option<u64>,
+}
+
+impl ChainTail {
+    /// Whether the newest queued candidate is labelled with the nonce it
+    /// leaves the account at (issue #518). Only a candidate a server before
+    /// that rule queued under another label (a timestamp, at the head) is
+    /// not: proposals derived from its label could never be pushed, so
+    /// nothing is recorded behind it until it leaves the queue. True when
+    /// nothing is queued or the nonce is unknown.
+    pub fn is_labelled_with_its_nonce(&self) -> bool {
+        match (self.nonce, self.account_nonce) {
+            (Some(label), Some(account_nonce)) => label == account_nonce,
+            _ => true,
+        }
+    }
 }
 
 /// An account's queued candidates, nonce-ascending, validated as an
@@ -161,6 +180,20 @@ impl CandidateChain {
         Self::load(storage, account_id, &current_state.commitment).await
     }
 
+    /// Load the chain behind a read of the tail (issue #517): as for an
+    /// admission whose base is the state read, a queue that no longer chains
+    /// from that state re-reads it once, in case a promotion raced the two
+    /// reads. An empty queue is served as read: nothing is judged against it,
+    /// so a state the account left a moment ago is only a stale read.
+    pub async fn load_for_read(
+        storage: &dyn StorageBackend,
+        account_id: &str,
+        current_state: &mut StateObject,
+    ) -> Result<Self> {
+        let read = current_state.commitment.clone();
+        Self::load_for_admission(storage, account_id, current_state, Some(&read)).await
+    }
+
     pub fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }
@@ -176,6 +209,26 @@ impl CandidateChain {
     /// Nonce of the newest queued candidate, if any.
     pub fn tail_nonce(&self) -> Option<u64> {
         self.candidates.last().map(|candidate| candidate.nonce)
+    }
+
+    /// The nonce a submission built on the tail must carry (issue #518): the
+    /// account nonce its transaction leaves the account at, one past the
+    /// tail's. A queued candidate is labelled with the nonce it leaves the
+    /// account at, so a queue needs no decode (a candidate a server before
+    /// #518 queued under another label is caught once the tail is replayed,
+    /// see [`ChainTail::is_labelled_with_its_nonce`]); with nothing queued it
+    /// is [`next_canonical_nonce`]. `None` when it cannot be known: a network
+    /// without account nonces.
+    pub async fn next_nonce(
+        &self,
+        state: &AppState,
+        storage: &dyn StorageBackend,
+        current_state: &StateObject,
+    ) -> Result<Option<u64>> {
+        match self.tail_nonce() {
+            Some(tail_nonce) => Ok(tail_nonce.checked_add(1)),
+            None => next_canonical_nonce(state, storage, current_state).await,
+        }
     }
 
     /// The commitment a new submission must build on.
@@ -218,6 +271,7 @@ impl CandidateChain {
                 commitment: current_state.commitment.clone(),
                 state_json: current_state.state_json.clone(),
                 nonce: None,
+                account_nonce: None,
             });
         };
         let expected_commitment = self.tail_commitment(&current_state.commitment).to_string();
@@ -231,16 +285,18 @@ impl CandidateChain {
             .iter()
             .map(|candidate| Arc::new(candidate.delta_payload.clone()))
             .collect();
-        let (state_json, commitment) = crate::network::reconstructor()
+        let (state_json, commitment, account_nonce) = crate::network::reconstructor()
             .run(move || {
                 let mut state_json = base_json;
                 let mut commitment = base_commitment;
+                let mut account_nonce = None;
                 for payload in payloads {
                     let applied = client.apply_delta(&state_json, &payload)?;
                     state_json = applied.state_json;
                     commitment = applied.commitment;
+                    account_nonce = applied.nonce;
                 }
-                Ok((state_json, commitment))
+                Ok((state_json, commitment, account_nonce))
             })
             .await
             .map_err(|e| match e {
@@ -275,8 +331,24 @@ impl CandidateChain {
             commitment,
             state_json,
             nonce: Some(tail_nonce),
+            account_nonce,
         })
     }
+}
+
+/// The nonce a submission built on the canonical state in `current_state`
+/// must carry (issue #518): its account nonce plus one, the nonce the
+/// submission's transaction leaves the account at
+/// (`get_canonical_nonce::canonical_account_nonce`). `None` on a network without account
+/// nonces.
+pub async fn next_canonical_nonce(
+    state: &AppState,
+    storage: &dyn StorageBackend,
+    current_state: &StateObject,
+) -> Result<Option<u64>> {
+    Ok(canonical_account_nonce(state, storage, current_state)
+        .await?
+        .and_then(|nonce| nonce.checked_add(1)))
 }
 
 /// Refuse to chain behind a candidate that changes who may act on the
@@ -341,11 +413,21 @@ pub async fn ensure_tail_keeps_auth(
         return Ok(());
     };
     if tail_binding != canonical {
+        let commitments = |binding: &AuthBinding| -> Vec<String> {
+            binding
+                .signers
+                .iter()
+                .map(|signer| signer.commitment.clone())
+                .collect()
+        };
+        let signers_changed = commitments(&tail_binding) != commitments(&canonical);
         tracing::info!(
             account_id = %current_state.account_id,
             tail_nonce,
-            signers_changed = tail_binding.signers != canonical.signers,
+            signers_changed,
+            signer_schemes_changed = !signers_changed && tail_binding.signers != canonical.signers,
             guardian_changed = tail_binding.guardian != canonical.guardian,
+            guardian_scheme_changed = tail_binding.guardian_scheme != canonical.guardian_scheme,
             "The newest queued candidate changes who may act on the account; \
              refusing to chain behind it until it promotes"
         );
@@ -686,8 +768,15 @@ mod tests {
 
     fn binding(signers: &[&str], guardian: Option<&str>) -> AuthBinding {
         AuthBinding {
-            signers: signers.iter().map(|s| s.to_string()).collect(),
+            signers: signers
+                .iter()
+                .map(|s| crate::metadata::auth::ChainCosigner {
+                    commitment: s.to_string(),
+                    scheme: None,
+                })
+                .collect(),
             guardian: guardian.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -705,6 +794,7 @@ mod tests {
             commitment: "0xc1".to_string(),
             state_json: serde_json::json!({"step": 1}),
             nonce: Some(1),
+            account_nonce: Some(1),
         }
     }
 
@@ -729,6 +819,7 @@ mod tests {
             commitment: "0xbase".to_string(),
             state_json: serde_json::json!({"step": 0}),
             nonce: None,
+            account_nonce: None,
         };
         ensure_tail_keeps_auth(&state, &stored_state(), &tail)
             .await

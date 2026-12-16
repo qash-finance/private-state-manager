@@ -100,7 +100,7 @@ async fn offline_creation_queries(scheme: SignatureScheme, seed: u8) -> Vec<Opti
     handle.get_pubkey_schemes()
 }
 
-/// Online creation (`ProposalBuilder::build_switch_guardian`), against a mock
+/// Online creation (`ProposalBuilder::draft_switch_guardian`), against a mock
 /// current GUARDIAN. The build is allowed to fail past the endpoint check:
 /// the mock's canned push response carries no matching commitment, and the
 /// call under test has already happened by then.
@@ -147,12 +147,12 @@ async fn finalization_queries(scheme: SignatureScheme, seed: u8) -> Vec<Option<S
     let tx_request = build_final_transaction_request(
         &client.miden_client,
         &tx_type,
-        &account,
+        &MultisigAccount::new(account.clone()),
         &auth_args,
         Vec::new(),
         None,
         Some(&[]),
-        scheme,
+        None,
     )
     .await
     .expect("switch request builds");

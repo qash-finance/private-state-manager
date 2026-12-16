@@ -1,3 +1,6 @@
+import type { TransactionRequestEnvelope } from './request-envelope.js';
+import type { ServerExecutionCapabilityWire } from './execution.js';
+
 export interface ServerFalconSignature {
   scheme: 'falcon';
   signature: string;
@@ -43,6 +46,11 @@ export interface ServerProposalMetadata {
   target_threshold?: number;
   required_signatures?: number;
   signer_commitments?: string[];
+  /**
+   * Target signer schemes (`"falcon"` / `"ecdsa"`), index-aligned with
+   * `signer_commitments` (issue #563). Proposer-supplied and stored as sent.
+   */
+  signer_schemes?: string[];
   target_procedure?: string;
   salt?: string;
   description?: string;
@@ -78,6 +86,7 @@ export interface ServerDeltaObject {
     data?: string;
     signatures?: Array<{ signer_id: string; signature: ServerProposalSignature }>;
     metadata?: ServerProposalMetadata;
+    transaction_request?: TransactionRequestEnvelope;
   };
   ack_sig?: string;
   ack_pubkey?: string;
@@ -113,6 +122,18 @@ export interface ServerStateObject {
   auth_scheme?: string;
 }
 
+export interface ServerQueuedCandidate {
+  nonce: number;
+  prev_commitment: string;
+  new_commitment: string;
+}
+
+export interface ServerStateTail {
+  state: ServerStateObject;
+  queue: ServerQueuedCandidate[];
+  accepts_submissions: boolean;
+}
+
 export interface ServerCanonicalNonceResponse {
   account_id: string;
   nonce: number;
@@ -121,7 +142,13 @@ export interface ServerCanonicalNonceResponse {
 
 export type ServerAuthConfig =
   | { MidenFalconRpo: { cosigner_commitments: string[] } }
-  | { MidenEcdsa: { cosigner_commitments: string[] } };
+  | { MidenEcdsa: { cosigner_commitments: string[] } }
+  | {
+      Miden: {
+        cosigners: { commitment: string; scheme: 'falcon' | 'ecdsa' }[];
+        guardian_scheme: 'falcon' | 'ecdsa';
+      };
+    };
 
 export interface ServerConfigureRequest {
   account_id: string;
@@ -143,12 +170,32 @@ export interface ServerDeltaProposalRequest {
     tx_summary: { data: string };
     signatures: Array<{ signer_id: string; signature: ServerProposalSignature }>;
     metadata?: ServerProposalMetadata;
+    transaction_request?: TransactionRequestEnvelope;
+    base_commitment?: string;
   };
 }
 
 export interface ServerDeltaProposalResponse {
   delta: ServerDeltaObject;
   commitment: string;
+}
+
+export interface ServerCheckProposalResponse {
+  allowed: boolean;
+  complete: boolean;
+}
+
+export interface ServerPolicyEntry {
+  module_id: string;
+  hooks: string[];
+  description: string;
+  params?: Record<string, unknown>;
+  account_layer?: Record<string, unknown>;
+}
+
+export interface ServerPoliciesResponse {
+  account_id: string;
+  policies: ServerPolicyEntry[];
 }
 
 export interface ServerProposalsResponse {
@@ -158,6 +205,7 @@ export interface ServerProposalsResponse {
 export interface ServerAbandonCandidateRequest {
   account_id: string;
   nonce: number;
+  proposal_id: string;
 }
 
 export interface ServerAbandonCandidateResponse {
@@ -165,6 +213,7 @@ export interface ServerAbandonCandidateResponse {
   nonce: number;
   state: 'pending' | 'abandoned' | 'retained';
   abandon_requested_at?: string;
+  commitment: string;
 }
 
 export interface ServerSignProposalRequest {
@@ -185,8 +234,10 @@ export interface ServerStatusResponse {
   environment: string;
   started_at: string;
   uptime_seconds: number;
+  execution?: ServerExecutionCapabilityWire | null;
   sessions?: {
     max_ttl_seconds: number;
+    request_auth_version?: number;
   };
 }
 
@@ -209,6 +260,7 @@ export interface ServerCreateSessionRequest {
 export interface ServerCreateSessionResponse {
   signer_commitment: string;
   expires_at: string;
+  request_auth_version?: number;
 }
 
 export interface ServerRevokeSessionResponse {

@@ -6,7 +6,7 @@ ARG MIN_CA_CERTIFICATES_VERSION=20250419~deb12u2
 # Build stage
 # For reproducible builds across machines, specify --platform:
 #   docker build --platform linux/amd64 ...
-FROM rust:1.98.1-bookworm as base-builder
+FROM rust:1.100.1-bookworm as base-builder
 ARG MIN_CA_CERTIFICATES_VERSION
 
 # Install protobuf compiler (pinned to upstream 3.21.12; the Debian
@@ -60,7 +60,6 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 COPY --from=benchmark-builder /app/target/release/guardian-prod-benchmarks /app/guardian-prod-benchmarks
-COPY --from=benchmark-builder /app/crates/contracts/masm /app/crates/contracts/masm
 
 ENTRYPOINT ["/app/guardian-prod-benchmarks"]
 

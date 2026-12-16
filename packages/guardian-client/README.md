@@ -66,13 +66,26 @@ await client.revokeSession(); // session-key-signed logout; back to the wallet
 await client.revokeAllSessions(); // wallet-signed: ends every session of the signer
 ```
 
-The delegated signer signs reads (`getState`, `getCanonicalNonce`, `getDelta`,
+The delegated signer signs reads (`getState`, `getCanonicalNonce`, `getStateTail`, `getDelta`,
 `getDeltaSince`, `getDeltaHistory`), proposal reads and proposal create/sign
 (`getDeltaProposals`, `getDeltaProposal`, `pushDeltaProposal`,
-`signDeltaProposal`). Every other route uses the wallet signer, including
-`configure`, `pushDelta`, `abandonCandidate`, account lookup and
+`signDeltaProposal`), execution requests and status reads
+(`executeDeltaProposal`, `getDeltaProposalExecution`, `getCurrentExecution`)
+and delta pushes (`pushDelta`). Every other route uses the wallet signer,
+including `configure`, `abandonCandidate`, account lookup and
 `revokeAllSessions`; the server rejects session credentials there with
-`wallet_signature_required`.
+`wallet_signature_required`, as an older Guardian does for `pushDelta`.
+
+Session requests carry `x-auth-format: session-v2`. A `SessionRequestSigner`
+receives the route's `SessionOperation` as the first argument of
+`signRequest(operation, accountId, timestamp, payload)` and signs
+`sessionRequestEnvelope(SessionTransport.Http, operation, requestWord)` (62
+bytes, P-256 over SHA-256), where `requestWord` is the 32-byte
+`AuthRequestMessage` word a wallet would sign. `createSession` throws
+`UnsupportedAuthVersionError` when the Guardian does not report
+`requestAuthVersion: 2`, and requests in the old format are answered with
+`unsupported_auth_version`; neither ends the session or falls back to the
+wallet.
 
 A session is used only while the wallet that granted it
 (`session.signerCommitment`) is the client's signer. It is dropped 30 seconds
@@ -104,6 +117,23 @@ await client.configure({
 });
 ```
 
+An account whose cosigners do not all use one signature scheme (for example
+an ECDSA wallet and a locally held Falcon key) declares each cosigner's scheme
+and the GUARDIAN's scheme with the `Miden` variant. Keep the single-scheme
+variants for every other account: Guardian versions before this variant reject it.
+
+```typescript
+const auth: AuthConfig = {
+  Miden: {
+    cosigners: [
+      { commitment: walletCommitment, scheme: 'ecdsa' },
+      { commitment: falconCommitment, scheme: 'falcon' },
+    ],
+    guardian_scheme: 'ecdsa',
+  },
+};
+```
+
 ### Get Account State
 
 ```typescript
@@ -131,26 +161,80 @@ if (!inSync) {
 }
 ```
 
+### Get the Queue Tail
+
+With `GUARDIAN_MAX_PENDING_CANDIDATES_PER_ACCOUNT` above 1 on the server, a new
+delta or proposal must build on the tail of the account's candidate queue
+(issue #517), which `getState` does not serve. `getStateTail` returns it, shaped
+as `getState` returns a state, with the queued candidates that lead there,
+oldest first (`GET /state/tail`). With nothing queued it is the canonical
+state and `queue` is empty. The tail is not on chain until the queued
+candidates land: check that the chain sits at the canonical state or a queued
+`newCommitment` before building on it, and expect to resync if one never
+lands. `acceptsSubmissions` is false while the queue would refuse anything
+built on the tail with `conflict_pending_delta` (a full queue, which at the
+default depth of 1 is any queue; a tail that changes the signers or the
+guardian key; a candidate a server before 0.19.0 queued under another label):
+wait for the queue to drain instead. Do not import the tail into a
+miden-client store, which cannot roll it back if a queued candidate never
+lands; see
+[Queue tail for cosigners](../../docs/MIDEN_COMPATIBILITY.md#queue-tail-for-cosigners-0190)
+for how to check it. Each read replays the queue on the server, so read it
+before building and poll `getCanonicalNonce`. A server before 0.19.0 answers
+404.
+
+```typescript
+const { state, queue, acceptsSubmissions } = await client.getStateTail(accountId);
+if (!acceptsSubmissions) {
+  // anything built on the tail would be refused: wait for the queue to drain
+}
+// build the next transaction on `state`, then propose it on that base:
+await client.pushDeltaProposal({
+  accountId,
+  nonce: tailAccountNonce + 1, // the nonce of the account in `state.stateJson`, plus one
+  deltaPayload: { txSummary, signatures: [], metadata, baseCommitment: state.commitment },
+});
+```
+
+`deltaPayload.baseCommitment` names the state a proposal's summary was built
+on. When it is present, GUARDIAN 0.19.0 and later record the proposal only if
+that state is the queue tail (the canonical state when nothing is queued),
+refusing a base another queued candidate claimed with `conflict_pending_delta`
+and any other with `commitment_mismatch`; earlier servers store it and ignore
+it. Without it, the proposal is judged by its nonce alone.
+
 ### Abandon a Stuck Candidate
 
 If an approved transaction died client-side after guardian approval, its
 candidate keeps the account locked: new proposals and deltas answer
 `409 conflict_pending_delta` while the account's candidate queue (one
 candidate by default) is full, when they build on the state that candidate
-already claimed, or when their nonce does not extend the queue (a proposal's
-must be the newest queued candidate's plus one), and any candidate queued
-behind it can never land. Record an
+already claimed, or when their nonce does not exceed the newest queued
+candidate's, and any candidate queued behind it can never land. Record an
 abandon intent and poll for the resolution:
 
 ```typescript
-const accepted = await client.abandonCandidate(accountId, nonce);
+// `proposalId` names the transaction: its summary's commitment (the
+// proposal id of a multisig proposal).
+const accepted = await client.abandonCandidate(accountId, nonce, proposalId);
 console.log(accepted.state); // 'pending'
 
 // The guardian's worker confirms over a short quarantine that the tx did
 // not land, then releases the account.
-const status = await client.abandonStatus(accountId, nonce);
+const status = await client.abandonStatus(accountId, nonce, accepted.commitment);
 // 'waiting' | 'landed' | 'abandoned' | 'retained' | 'unexpected'
 ```
+
+Pass the `commitment` the abandon returned: a Guardian execution can archive
+the abandoned delta and take its nonce, so the nonce alone does not identify
+it. Once that other delta is canonical the status is `'abandoned'`, since the
+abandoned transaction can no longer land.
+
+`proposalId` is the transaction summary's commitment, the id the server gave
+the proposal when it was pushed (the `commitment` of the
+`pushDeltaProposal` response). Naming it needs a Guardian server from the
+same release: an older server does not know `proposal_id` and refuses the
+signed request as unauthenticated, before recording anything.
 
 `'retained'` means the guardian stopped actively verifying the candidate
 and released the account slot, but the on-chain outcome is still
@@ -247,6 +331,40 @@ const result = await client.pushDelta({
 });
 ```
 
+`nonce` is the account nonce the transaction leaves the account at: the
+current account nonce plus one (`1` above, for an account at nonce 0). A
+proposal carries the nonce its delta will be pushed with. Guardian 0.19.0
+and later refuse any other label with `invalid_delta`.
+
+### Execute a Proposal Through Guardian
+
+A proposal pushed with a `transactionRequest` (a Guardian-executable proposal) can be proved,
+submitted and committed by Guardian once it has enough signatures. Fetched proposals keep the
+stored request in `deltaPayload.transactionRequest`.
+
+```typescript
+import { isTerminalExecutionState } from '@openzeppelin/guardian-client';
+
+let execution = await client.executeDeltaProposal(accountId, proposalId);
+while (!isTerminalExecutionState(execution.state)) {
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  execution = await client.getDeltaProposalExecution(accountId, proposalId);
+}
+
+// The account's in-flight execution, or null
+const current = await client.getCurrentExecution(accountId);
+```
+
+Guardian refuses a guardian switch with `proposal_executes_locally` (`meta.reason`
+`switch_guardian`): the client that executes a switch registers the account at the new Guardian.
+
+A refusal throws a `GuardianHttpError` whose `rawCode` is the wire code (for example
+`GUARDIAN_EXECUTION_CONFLICT`, with `meta.blockingProposalId`). `getStatus()` reports in
+`execution` whether the server offers Guardian execution at all; a Guardian that predates
+Guardian execution sends none, and `execution` is then absent: it does not offer it. The multisig SDK adds a
+`waitForGuardianExecution` helper with backoff, retries and a deadline; see
+[`docs/MULTISIG_SDK.md`](../../docs/MULTISIG_SDK.md#guardian-execution).
+
 ### Get Deltas
 
 ```typescript
@@ -315,6 +433,22 @@ try {
   }
 }
 ```
+
+### Policy module refusals
+
+A request a policy module refuses is a `GuardianHttpError` whose
+`moduleRefusal()` returns `{ kind: 'denied', module, reasonCode, layer,
+clientMessage }` (final; a generic denial has only `reasonCode:
+'policy_denied'`) or `{ kind: 'unavailable', module }` (retryable; `module` is
+`null` for an instance with generic denials), and `null`
+for any other error. `getPolicies(accountId)` lists the rules the Guardian
+discloses, and `checkDeltaProposal(request)` runs the policy modules on a
+proposal without storing it. A Guardian execution a module refuses ends
+`failed` with `error.code` `GUARDIAN_EXECUTION_MODULE_DENIED`, whose parsed `error`
+carries `module`, `reasonCode`, `layer` and `clientMessage` as fields (the server
+sends them in `meta`, as for a denial), or `GUARDIAN_EXECUTION_MODULE_UNAVAILABLE`
+(`error.module`, `null` for an instance with generic denials), and its proposal is
+kept.
 
 ### Rate limits and retries
 

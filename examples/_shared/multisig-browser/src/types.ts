@@ -12,6 +12,7 @@ import type {
   VaultBalance,
   ProverConfig,
   RpcConfig,
+  ProposalExecutionMode,
 } from '@openzeppelin/miden-multisig-client';
 
 export type BrowserProverConfig = ProverConfig;
@@ -89,6 +90,7 @@ export interface SerializedProposal {
   txSummary: string;
   signatures: SerializedProposalSignatureEntry[];
   metadata: ProposalMetadata;
+  verification: Proposal['verification'];
 }
 
 export interface SerializedExternalWalletState {
@@ -132,6 +134,7 @@ export interface BrowserSessionSnapshot {
   midenRpcEndpoint: string | null;
   signerSource: WalletSource | null;
   signatureScheme: SignatureScheme | null;
+  executionMode: ProposalExecutionMode | null;
   guardianPubkey: string | null;
   localSigners: SerializedSignerInfo | null;
   midenWallet: SerializedExternalWalletState;
@@ -221,6 +224,7 @@ export function serializeProposal(proposal: Proposal): SerializedProposal {
     txSummary: proposal.txSummary,
     signatures: proposal.signatures.map(serializeProposalSignature),
     metadata: proposal.metadata,
+    verification: proposal.verification,
   };
 }
 

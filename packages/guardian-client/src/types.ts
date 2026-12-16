@@ -1,4 +1,8 @@
+import type { SessionOperation, WriteSequencer } from './session-request.js';
+import type { TransactionRequestEnvelope } from './request-envelope.js';
+
 import type { RequestAuthPayload } from './auth-request.js';
+import type { ServerExecutionCapability } from './execution.js';
 
 export interface Signer {
   readonly commitment: string;
@@ -92,7 +96,7 @@ export type SessionEndReason = 'logout' | 'expired' | 'revoked' | 'rejected';
 
 /**
  * Signs session-eligible requests on behalf of a wallet after a session grant
- * was registered. Requests carry `x-auth-format: session`.
+ * was registered. Requests carry `x-auth-format: session-v2`.
  */
 export interface SessionRequestSigner {
   /** Hex SEC1-compressed P-256 session public key, sent as `x-pubkey`. */
@@ -104,7 +108,21 @@ export interface SessionRequestSigner {
   readonly signerCommitment: string;
   /** Unix seconds. */
   readonly expiresAt: number;
+  /**
+   * The next request timestamp (Unix ms) for `accountId`: strictly increasing
+   * per account for this session, never more than a second ahead of the
+   * clock, and jumped near that limit when `afterReplay` (see
+   * `SessionTimestamps`).
+   */
+  nextTimestamp(accountId: string, afterReplay: boolean): Promise<number>;
+  /** Orders this session's writes per account; shared by every client using it. */
+  readonly writeSequencer: WriteSequencer;
+  /**
+   * Sign the version 2 envelope (see `sessionRequestEnvelope`) of this
+   * request over HTTP as `operation`.
+   */
   signRequest(
+    operation: SessionOperation,
     accountId: string,
     timestamp: number,
     requestPayload: RequestAuthPayload
@@ -125,14 +143,25 @@ export interface CreateSessionRequest {
   grant: SessionGrantFields;
 }
 
-export interface CreateSessionResponse {
+/** How a Guardian expects session requests to be signed. */
+export interface SessionRequestPolicy {
+  /**
+   * The session request envelope version; this client signs 2, under which
+   * each signed session read is admitted once, within 60 s of server time,
+   * except the canonical nonce poll, accepted every time within 60 s behind
+   * and 30 s ahead.
+   */
+  requestAuthVersion: number;
+}
+
+export interface CreateSessionResponse extends SessionRequestPolicy {
   signerCommitment: string;
   /** RFC 3339 UTC. */
   expiresAt: string;
 }
 
 /** Session parameters a Guardian advertises on `GET /status`. */
-export interface SessionsStatus {
+export interface SessionsStatus extends Partial<SessionRequestPolicy> {
   /** Grants may expire at most this many seconds after registration. */
   maxTtlSeconds: number;
 }
@@ -153,6 +182,12 @@ export type ProposalSignature = FalconSignature | EcdsaSignature;
 
 export type SignatureScheme = 'falcon' | 'ecdsa';
 
+/** One cosigner of a {@link AuthConfig} `Miden` auth and the scheme Guardian verifies its signatures under. */
+export interface MidenCosignerConfig {
+  commitment: string;
+  scheme: SignatureScheme;
+}
+
 export type AuthConfig =
   | {
       MidenFalconRpo: {
@@ -162,6 +197,18 @@ export type AuthConfig =
   | {
       MidenEcdsa: {
         cosigner_commitments: string[];
+      };
+    }
+  /**
+   * Cosigners that each carry their own scheme, and the GUARDIAN's scheme
+   * (issue #563). Send it only for an account whose cosigners and GUARDIAN
+   * do not all share one scheme; servers before #563 reject it, and the
+   * single-scheme variants keep serving the accounts that do.
+   */
+  | {
+      Miden: {
+        cosigners: MidenCosignerConfig[];
+        guardian_scheme: SignatureScheme;
       };
     };
 
@@ -206,6 +253,15 @@ export interface ProposalMetadata {
   targetThreshold?: number;
   requiredSignatures?: number;
   signerCommitments?: string[];
+  /**
+   * Target signer schemes (`"falcon"` / `"ecdsa"`), index-aligned with
+   * `signerCommitments`, for an update-signers proposal whose signers do not
+   * all share one scheme (issue #563). Absent => every target signer keeps the
+   * proposer's scheme. GUARDIAN stores the proposer's values as sent, so a
+   * consumer validates them, as it validates the rest of the metadata against
+   * the transaction summary, before relying on them.
+   */
+  signerSchemes?: string[];
   targetProcedure?: string;
   salt?: string;
   description?: string;
@@ -245,6 +301,8 @@ export interface DeltaObject {
     txSummary: { data: string };
     signatures: Array<{ signerId: string; signature: ProposalSignature }>;
     metadata?: ProposalMetadata;
+    /** The request a Guardian-executable proposal stores. Absent on a self-executed one. */
+    transactionRequest?: TransactionRequestEnvelope;
   };
   ackSig?: string;
   ackPubkey?: string;
@@ -268,7 +326,49 @@ export interface StateObject {
   stateJson: { data: string };
   createdAt: string;
   updatedAt: string;
+  /** `falcon` or `ecdsa` when the account's cosigners and GUARDIAN share that scheme, `mixed` when they do not. */
   authScheme?: string;
+}
+
+/** A queued candidate the queue tail replays (`GET /state/tail`). */
+export interface QueuedCandidate {
+  /** The account nonce the candidate's transaction leaves the account at. */
+  nonce: number;
+  /** The state it builds on: the canonical state for the oldest, the previous candidate's `newCommitment` after it. */
+  prevCommitment: string;
+  /** The state it leaves the account at. */
+  newCommitment: string;
+}
+
+/**
+ * The queue tail (`GET /state/tail`, issue #517): the state a new delta or
+ * proposal must build on while the account's candidate queue holds
+ * candidates, and the candidates that lead to it.
+ */
+export interface StateTail {
+  /**
+   * The canonical state with every queued candidate applied, shaped as
+   * `getState` returns a state; the canonical state itself when nothing is
+   * queued. Not on chain until the queued candidates land.
+   */
+  state: StateObject;
+  /**
+   * The queued candidates, oldest first: the first builds on the canonical
+   * state, each later one on the one before it, and the last one's
+   * `newCommitment` is the tail's commitment. Empty when nothing is queued.
+   */
+  queue: QueuedCandidate[];
+  /**
+   * Whether the queue takes a delta or proposal built on this tail now.
+   * False while the queue is full (at the default depth of 1, whenever
+   * anything is queued), while the tail changes the account's signers or
+   * guardian key, or while its newest candidate was queued by a server before
+   * 0.19.0 under a label other than its nonce: a submission on the tail then
+   * gets `conflict_pending_delta`, so wait for the queue to drain and read
+   * again. True holds only at this read: the tail can move before the push,
+   * and the account's status and the proposal limits still apply.
+   */
+  acceptsSubmissions: boolean;
 }
 
 /**
@@ -310,6 +410,11 @@ export interface StatusResponse {
   environment: string;
   startedAt: string;
   uptimeSeconds: number;
+  /**
+   * Whether the server accepts Guardian execution requests. Absent on a Guardian that predates
+   * Guardian execution: it does not offer it.
+   */
+  execution?: ServerExecutionCapability;
   /** Present on every Guardian that accepts session grants; absent on older servers. */
   sessions?: SessionsStatus;
 }
@@ -321,12 +426,46 @@ export interface DeltaProposalRequest {
     txSummary: { data: string };
     signatures: Array<{ signerId: string; signature: ProposalSignature }>;
     metadata?: ProposalMetadata;
+    /** The request a Guardian-executable proposal stores. Omit for a self-executed one. */
+    transactionRequest?: TransactionRequestEnvelope;
+    /**
+     * Commitment of the state the summary was built on (issue #517). GUARDIAN
+     * 0.19.0 and later record the proposal only when it is the queue tail,
+     * refusing a base another queued candidate claimed with
+     * `conflict_pending_delta` and an unknown one with `commitment_mismatch`.
+     * Omit it to be judged by the nonce alone; earlier servers store it with
+     * the payload and ignore it.
+     */
+    baseCommitment?: string;
   };
 }
 
 export interface DeltaProposalResponse {
   delta: DeltaObject;
   commitment: string;
+}
+
+/**
+ * The answer of a proposal check that passed: the Guardian's policy modules
+ * would let the proposal be created. A refusal is thrown as the same error
+ * creation returns.
+ */
+export interface CheckProposalResult {
+  allowed: true;
+  /** False when a module that opts out of checks was skipped. */
+  complete: boolean;
+}
+
+/** A policy the Guardian applies to the account, as far as its operator discloses it. */
+export interface Policy {
+  moduleId: string;
+  /** Where it runs, for example `before_proposal_created`. */
+  hooks: string[];
+  description: string;
+  /** The rule's parameters, where disclosed. */
+  params?: Record<string, unknown>;
+  /** This account's own stricter layer on the rule, where disclosed. */
+  accountLayer?: Record<string, unknown>;
 }
 
 export interface ProposalsResponse {
@@ -357,13 +496,22 @@ export interface AbandonCandidateResponse {
    * return the original timestamp; absent once resolved.
    */
   abandonRequestedAt?: string;
+  /**
+   * The abandoned delta's `new_commitment`. Another delta can later take
+   * the same nonce (a Guardian execution archives the abandoned one), so
+   * pass this to `abandonStatus` to poll for this delta.
+   */
+  commitment: string;
 }
 
 /**
  * Resolution of an abandon request, as observed via the delta feed.
  * `'retained'` means the account slot is released but the on-chain
  * outcome is still uncertain — "unlocked but unresolved", never to be
- * read as "the transaction did not land".
+ * read as "the transaction did not land". When another delta has taken
+ * the nonce, `'abandoned'` means it is canonical (the abandoned
+ * transaction can no longer land) and `'waiting'` that it is still a
+ * candidate.
  */
 export type AbandonStatus = 'waiting' | 'landed' | 'abandoned' | 'retained' | 'unexpected';
 

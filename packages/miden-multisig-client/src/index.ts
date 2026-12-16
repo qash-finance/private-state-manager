@@ -87,6 +87,7 @@ export {
   type CreateProposalOptions,
   type CreateSignerProposalOptions,
   type CreateP2idProposalOptions,
+  type CheckableTransaction,
 } from './multisig.js';
 export { AccountInspector, type DetectedMultisigConfig, type VaultBalance } from './inspector.js';
 export {
@@ -120,7 +121,7 @@ export type {
 } from './transaction/options.js';
 
 export { GuardianHttpClient, GuardianHttpError } from '@openzeppelin/guardian-client';
-export type { GuardianErrorMeta } from '@openzeppelin/guardian-client';
+export type { CheckProposalResult, GuardianErrorMeta, ModuleRefusal, Policy } from '@openzeppelin/guardian-client';
 // Typed error-code vocabulary (issue #318): branch on GuardianErrorCode,
 // never on message text; unknown wire codes surface via rawCode.
 export {
@@ -129,6 +130,40 @@ export {
   normalizeGuardianErrorCode,
 } from '@openzeppelin/guardian-client';
 export type { GuardianErrorCode } from '@openzeppelin/guardian-client';
+export {
+  EXECUTION_FAILURE_CODES,
+  EXECUTION_STATES,
+  EXPIRATION_BOUNDS,
+  FOREIGN_ACCOUNT_UNAVAILABLE_REASONS,
+  REQUEST_INVALID_REASONS,
+  isTerminalExecutionState,
+} from '@openzeppelin/guardian-client';
+export {
+  DEFAULT_EXECUTION_WAIT_OPTIONS,
+  GuardianExecutionRefusedError,
+  GuardianExecutionWaitTimeoutError,
+  LocalExecutionRequiredError,
+  ProposalNotHeldLocallyError,
+  describeLocalExecutionReason,
+  localExecutionReason,
+  type ExecutionWaitOptions,
+  type LocalExecutionReason,
+} from './multisig/guardianExecution.js';
+export type {
+  ExecutionFailure,
+  ExecutionFailureCode,
+  ExecutionState,
+  ExpirationBound,
+  ForeignAccountUnavailableReason,
+  ProposalExecution,
+  RequestInvalidReason,
+  TransactionRequestEnvelope,
+} from '@openzeppelin/guardian-client';
+export {
+  GUARDIAN_EXECUTABLE_APPROVAL_EXPIRATION_DELTA,
+  GUARDIAN_EXECUTABLE_TX_EXPIRATION_DELTA,
+} from './transaction/expiration.js';
+export type { ProposalExecutionMode } from './transaction/expiration.js';
 export type {
   HistoryDecodeSection,
   HistoryDecodeWarning,
@@ -185,6 +220,12 @@ export {
   buildGuardianStorageSlots,
   storageLayoutBuilder,
   StorageLayoutBuilder,
+  resolveSignerSpecs,
+  SignerSchemeMismatchError,
+  KeySchemeMismatchError,
+  GuardianMixedSchemesUnsupportedError,
+  type SignerSchemeChange,
+  type SignerSchemeErrorCode,
 } from './account/index.js';
 
 export {
@@ -241,6 +282,8 @@ export type {
   MultisigConfig,
   CreateAccountResult,
   ProcedureThreshold,
+  SignerSpec,
+  SignerInput,
 
   // Proposal types
   Proposal,

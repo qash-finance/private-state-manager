@@ -722,6 +722,16 @@ mod tests {
                 .await
         }
 
+        async fn sync_chain_mmr_v2(
+            &self,
+            current_block_height: BlockNumber,
+            upper_bound: miden_client::rpc::domain::sync::SyncTarget,
+        ) -> std::result::Result<miden_client::rpc::domain::sync::ChainMmrInfo, RpcError> {
+            self.inner
+                .sync_chain_mmr_v2(current_block_height, upper_bound)
+                .await
+        }
+
         async fn get_block_by_number(
             &self,
             block_num: BlockNumber,
@@ -826,7 +836,6 @@ mod tests {
 
         async fn get_account(
             &self,
-            _account_id: AccountId,
             _request: miden_client::rpc::domain::account::GetAccountRequest,
         ) -> std::result::Result<
             (

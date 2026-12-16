@@ -4,9 +4,10 @@ pub use guardian_shared::retry::RpcReadMode;
 
 use crate::config::positive_u32_from_env;
 use crate::error::GuardianError;
-use crate::metadata::auth::{Auth, Credentials};
+use crate::metadata::auth::{Auth, ChainCosigner, Credentials};
 use crate::state_object::StateHead;
 use async_trait::async_trait;
+use guardian_shared::SignatureScheme;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -76,19 +77,45 @@ impl From<ReconstructError> for GuardianError {
 /// `buffer_unordered(max_concurrent_accounts)` could otherwise queue many
 /// reconstructions on the `cpu` gate, and a `push_delta` arriving after them
 /// would wait behind the whole backlog. With `admission` capacity 1, only the
-/// active background reconstruction can hold or wait for `cpu`.
+/// active background reconstruction can hold or wait for `cpu`. A larger
+/// admission (see [`Self::allow_background_admission`]) lets that many
+/// background reconstructions run at once, never more than `cpu` allows.
 #[derive(Clone)]
 pub struct Reconstructor {
     cpu: Arc<Semaphore>,
+    cpu_permits: usize,
     admission: Arc<Semaphore>,
+    admission_capacity: Arc<std::sync::Mutex<usize>>,
 }
 
 impl Reconstructor {
     fn with_capacity(cpu_permits: usize) -> Self {
         Self {
             cpu: Arc::new(Semaphore::new(cpu_permits)),
+            cpu_permits,
             admission: Arc::new(Semaphore::new(1)),
+            admission_capacity: Arc::new(std::sync::Mutex::new(1)),
         }
+    }
+
+    /// Raise the background admission gate to `admission` concurrent
+    /// reconstructions, capped at the CPU gate. It never lowers the gate.
+    /// Returns the capacity in effect.
+    pub fn allow_background_admission(
+        &self,
+        admission: crate::canonicalization::RebuildAdmission,
+    ) -> usize {
+        let admission = admission.for_slots(self.cpu_permits);
+        let target = admission.clamp(1, self.cpu_permits);
+        let mut capacity = self
+            .admission_capacity
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if target > *capacity {
+            self.admission.add_permits(target - *capacity);
+            *capacity = target;
+        }
+        *capacity
     }
 
     /// API path (`push_delta`): straight to the shared CPU gate.
@@ -134,10 +161,24 @@ impl Reconstructor {
             .await
             .map_err(|e| ReconstructError::Task(format!("reconstruction gate closed: {e}")))?;
 
+        let span = tracing::Span::current();
+        let kind = if admission.is_some() {
+            "background"
+        } else {
+            "foreground"
+        };
         match tokio::task::spawn_blocking(move || {
+            let _span = span.enter();
             let _admission = admission;
             let _cpu = cpu;
-            op()
+            let started = std::time::Instant::now();
+            let result = op();
+            metrics::histogram!(
+                crate::metrics::names::STATE_RECONSTRUCTION_DURATION_SECONDS,
+                crate::metrics::names::LABEL_KIND => kind
+            )
+            .record(started.elapsed().as_secs_f64());
+            result
         })
         .await
         {
@@ -173,6 +214,13 @@ pub fn reconstructor() -> &'static Reconstructor {
 /// landed yet, or the account advanced past the expected state), not an
 /// error: `Err` from [`NetworkClient::verify_commitment`] is reserved for
 /// failures to make the comparison at all, such as an RPC failure.
+/// An account's on-chain state as of the block the node read it at, both from one response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedState {
+    pub verification: StateVerification,
+    pub block: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateVerification {
     /// The on-chain commitment equals the locally-computed one.
@@ -224,6 +272,35 @@ pub struct TransactionSearch {
     pub resume_from_block: u32,
 }
 
+/// An account as policy modules see it, with its nonce: the fee note a transaction creates
+/// derives its serial number from the nonce of the state it starts from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleAccount {
+    pub view: guardian_module_sdk::AccountView,
+    pub nonce: u64,
+}
+
+/// What policy modules receive about a delta, built from the decode that verifies and applies
+/// it: the account views of its base state and of the state it produces, and the transaction.
+/// Each part that cannot be extracted is kept as its error, so the decode itself still
+/// succeeds; a request that needs a missing part cannot be built, and the pipeline then refuses
+/// as unavailable whatever the modules' `on_error` says (RFC 0002 section 4.2), since a
+/// requester could otherwise switch fail-open modules off with a delta they cannot read.
+#[derive(Debug, Clone)]
+pub struct ModuleInputs {
+    pub before: Result<ModuleAccount, String>,
+    pub after: Result<ModuleAccount, String>,
+    pub transaction: Result<ModuleTransaction, String>,
+}
+
+/// What policy modules receive about an account state at registration, from one decode: the
+/// account view and the whole vault and storage.
+#[derive(Debug, Clone)]
+pub struct ModuleAccountInputs {
+    pub view: Result<ModuleAccount, String>,
+    pub state: Result<guardian_module_sdk::MidenAccountState, String>,
+}
+
 /// The state [`NetworkClient::apply_delta`] produced: the new state blob,
 /// plus the commitment, nonce, and auth bindings of the account it encodes,
 /// read off the account the method already holds so a caller persisting or
@@ -235,10 +312,10 @@ pub struct AppliedState {
     /// `None` on a network without account nonces (see
     /// [`crate::state_object::StateObject::nonce`]).
     pub nonce: Option<u64>,
-    /// Cosigner public key commitments the account's storage carries, the
-    /// values [`NetworkClient::should_update_auth`] reads. Empty when the
-    /// account carries none.
-    pub cosigner_commitments: Vec<String>,
+    /// Cosigners the account's storage carries, each with the scheme it
+    /// stores for it, the values [`NetworkClient::should_update_auth`]
+    /// reads. Empty when the account carries none.
+    pub cosigners: Vec<ChainCosigner>,
     /// The guardian public key commitment the account's storage carries,
     /// the value [`NetworkClient::extract_guardian_commitment`] reads.
     pub guardian_commitment: Option<String>,
@@ -248,10 +325,10 @@ impl AppliedState {
     /// The account auth to persist after this state commits, or `None`
     /// when the state carries no cosigner commitments to sync.
     pub fn updated_auth(&self, current_auth: &Auth) -> Option<Auth> {
-        if self.cosigner_commitments.is_empty() {
+        if self.cosigners.is_empty() {
             None
         } else {
-            Some(current_auth.with_updated_commitments(self.cosigner_commitments.clone()))
+            Some(current_auth.with_chain_cosigners(self.cosigners.clone()))
         }
     }
 }
@@ -262,10 +339,22 @@ impl AppliedState {
 /// decode. An account whose layout carries neither has an empty roster
 /// and no guardian; two states of one account compare equal when the
 /// queued candidates between them changed neither (issue #17).
+/// The schemes are part of the binding: a candidate that keeps every key
+/// but re-registers one under another scheme changes who may sign.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuthBinding {
-    pub signers: Vec<String>,
+    /// Sorted by commitment.
+    pub signers: Vec<ChainCosigner>,
     pub guardian: Option<String>,
+    pub guardian_scheme: Option<SignatureScheme>,
+}
+
+/// What a policy module receives about one transaction: the projection and the summary's
+/// binary encoding, both decoded from the same bytes the Guardian signs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModuleTransaction {
+    pub projection: guardian_module_sdk::MidenTransaction,
+    pub raw_tx_summary: Vec<u8>,
 }
 
 #[async_trait]
@@ -293,6 +382,16 @@ pub trait NetworkClient: Send + Sync {
         read_mode: RpcReadMode,
     ) -> Result<StateVerification, String>;
 
+    /// [`Self::verify_commitment`] together with the block the node read the account at. The
+    /// two come from one response, so the state is exactly the account's as of that block,
+    /// which a separate tip read, possibly served by another node, cannot promise.
+    async fn observe_commitment(
+        &self,
+        account_id: &str,
+        expected_commitment: &str,
+        read_mode: RpcReadMode,
+    ) -> Result<ObservedState, String>;
+
     /// Verify delta is valid for given state
     fn verify_delta(
         &self,
@@ -316,6 +415,62 @@ pub trait NetworkClient: Send + Sync {
         prev_state_json: &serde_json::Value,
         delta_payload: &serde_json::Value,
     ) -> Result<AppliedState, String>;
+
+    /// [`Self::verify_and_apply_delta`] on a previous state the caller has
+    /// already decoded, so a request that reads the decoded account for its
+    /// own checks does not rebuild it a second time.
+    fn verify_and_apply_delta_to_account(
+        &self,
+        prev_proof: &str,
+        prev_account: miden_protocol::account::Account,
+        delta_payload: &serde_json::Value,
+    ) -> Result<AppliedState, String>;
+
+    /// Verifies (when `prev_commitment` is given) and applies `delta_payload`, and builds what
+    /// policy modules receive about it from the same decode. Called inside the reconstruction
+    /// task, so request assembly decodes nothing. The transaction's fee note is told apart with
+    /// the chain fee [`Self::load_fee_faucet`] loaded before.
+    fn apply_delta_with_module_inputs(
+        &self,
+        prev_commitment: Option<&str>,
+        prev_state_json: &serde_json::Value,
+        delta_payload: &serde_json::Value,
+    ) -> Result<(AppliedState, ModuleInputs), String> {
+        let applied = match prev_commitment {
+            Some(prev_commitment) => {
+                self.verify_and_apply_delta(prev_commitment, prev_state_json, delta_payload)?
+            }
+            None => self.apply_delta(prev_state_json, delta_payload)?,
+        };
+        let before = self.module_account_view(prev_state_json);
+        let transaction = before
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|before| self.module_transaction(delta_payload, before.nonce));
+        let inputs = ModuleInputs {
+            before,
+            after: self.module_account_view(&applied.state_json),
+            transaction,
+        };
+        Ok((applied, inputs))
+    }
+
+    /// [`Self::apply_delta_with_module_inputs`] on a previous state the caller has already
+    /// decoded, as [`Self::verify_and_apply_delta_to_account`] is to
+    /// [`Self::verify_and_apply_delta`].
+    fn verify_and_apply_delta_to_account_with_module_inputs(
+        &self,
+        prev_proof: &str,
+        prev_account: miden_protocol::account::Account,
+        delta_payload: &serde_json::Value,
+    ) -> Result<(AppliedState, ModuleInputs), String> {
+        use guardian_shared::ToJson;
+        self.apply_delta_with_module_inputs(
+            Some(prev_proof),
+            &prev_account.to_json(),
+            delta_payload,
+        )
+    }
 
     /// Merge multiple deltas
     fn merge_deltas(
@@ -343,12 +498,31 @@ pub trait NetworkClient: Send + Sync {
         auth: &Auth,
     ) -> Result<(), String>;
 
-    /// Validate that account storage is bound to this server's GUARDIAN public key commitment.
+    /// Validate that account storage is bound to this server's GUARDIAN
+    /// public key commitment, stored under `expected_guardian_scheme`: the
+    /// scheme the account verifies this server's acknowledgements with.
     fn validate_guardian_commitment(
         &self,
         state_json: &serde_json::Value,
         expected_guardian_commitment: &str,
+        expected_guardian_scheme: SignatureScheme,
     ) -> Result<(), String>;
+
+    /// Validate that `state_json` carries the guarded multisig auth and that
+    /// every approver has a supported scheme stored for it. Guardian
+    /// acknowledges a delta only after the multisig push gate counts verified
+    /// cosigner approvals, so it registers no other account. The chain
+    /// verifies an approver's signatures under its stored scheme, so one
+    /// without it can never sign. `/configure` checks this; canonicalization
+    /// does not, and keeps an approver's registered scheme when the state
+    /// stores none.
+    fn validate_multisig_auth(&self, state_json: &serde_json::Value) -> Result<(), String>;
+
+    /// Validate that `state_json` is a state a new account can have: a
+    /// first state at nonce 0 starts with an empty vault. `/configure`
+    /// stores such a state with no chain read, since its seed binds the rest
+    /// of it to its account id.
+    fn validate_first_state(&self, state_json: &serde_json::Value) -> Result<(), String>;
 
     /// Extract the guardian public key commitment stored in the account
     /// state, or `Ok(None)` when the state carries no guardian binding
@@ -433,6 +607,50 @@ pub trait NetworkClient: Send + Sync {
     ) -> Result<Option<AuthBinding>, String> {
         let _ = state_json;
         Ok(None)
+    }
+
+    /// The account's signers and thresholds as policy modules see them. Errors on auth state
+    /// this network cannot interpret; an empty view is never returned.
+    fn module_account_view(&self, state_json: &serde_json::Value) -> Result<ModuleAccount, String> {
+        let _ = state_json;
+        Err("policy modules are not supported on this network".into())
+    }
+
+    /// The account view and the whole vault and storage of one state, from one decode, as a
+    /// registration's request carries them. Called inside the reconstruction task.
+    fn module_account_inputs(&self, state_json: &serde_json::Value) -> ModuleAccountInputs {
+        ModuleAccountInputs {
+            view: self.module_account_view(state_json),
+            state: self.module_account_state(state_json),
+        }
+    }
+
+    /// The account's whole vault and storage, as a registration's subject carries them.
+    fn module_account_state(
+        &self,
+        state_json: &serde_json::Value,
+    ) -> Result<guardian_module_sdk::MidenAccountState, String> {
+        let _ = state_json;
+        Err("policy modules are not supported on this network".into())
+    }
+
+    /// The decoded effects of a transaction as policy modules see them. `tx_summary` is the
+    /// bare summary the Guardian verifies and signs, never a proposal wrapper; `initial_nonce`
+    /// is the nonce of the state it starts from, which identifies its fee note.
+    fn module_transaction(
+        &self,
+        tx_summary: &serde_json::Value,
+        initial_nonce: u64,
+    ) -> Result<ModuleTransaction, String> {
+        let _ = (tx_summary, initial_nonce);
+        Err("policy modules are not supported on this network".into())
+    }
+
+    /// Reads the chain's fee faucet and base fee, again once the last read is stale, so module
+    /// projections can tell the transaction's fee note from a payment. Until a first read
+    /// succeeds a transaction carrying a fee-script note cannot be projected.
+    async fn load_fee_faucet(&self) -> Result<(), String> {
+        Ok(())
     }
 
     /// Determine if account auth should be updated given the state
@@ -548,10 +766,53 @@ impl RpcSettings {
         }
     }
 
+    /// The executor for Guardian execution on this network, when the configuration offers it.
+    /// `shutdown` is the execution drain's signal: a batch still collecting transactions is sent
+    /// as soon as it fires.
+    pub(crate) fn proposal_executor(
+        &self,
+        config: &crate::config::execution::ExecutionConfig,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Result<
+        Option<std::sync::Arc<dyn crate::services::execute_proposal::ProposalExecutor>>,
+        String,
+    > {
+        let Ok(prover) = config.availability() else {
+            return Ok(None);
+        };
+        match self {
+            Self::Miden(settings) => crate::network::miden::execution::executor_for(
+                settings.endpoint().expose_secret(),
+                settings.timeout(),
+                prover,
+                &config.batch,
+                shutdown,
+            )
+            .map(Some),
+        }
+    }
+
     /// The endpoint with credentials stripped, for startup logging.
     pub(crate) fn sanitized_endpoint(&self) -> String {
         match self {
             Self::Miden(settings) => settings.sanitized_endpoint(),
+        }
+    }
+
+    /// Opens committed-block sources on the configured node for block watch
+    /// (issue #585), polling as `config` says when it falls back to
+    /// polling. Nothing is connected until a source is opened.
+    pub(crate) fn block_source_factory(
+        &self,
+        config: &crate::block_watch::BlockWatchConfig,
+    ) -> Arc<dyn crate::jobs::block_watch::BlockSourceFactory> {
+        match self {
+            Self::Miden(settings) => Arc::new(miden::block_feed::MidenBlockSourceFactory::new(
+                settings.endpoint().clone(),
+                settings.client_settings(),
+                config.poll_interval(),
+                config.poll_block_spacing(),
+            )),
         }
     }
 
@@ -743,6 +1004,111 @@ mod tests {
     async fn capacity_two_allows_overlap_proving_the_gate_is_the_limiter() {
         let gate = Reconstructor::with_capacity(2);
         assert_eq!(peak_concurrency(&gate).await, 2);
+    }
+
+    #[test]
+    fn background_admission_is_capped_by_the_cpu_gate_and_never_lowered() {
+        let gate = Reconstructor::with_capacity(4);
+        assert_eq!(
+            gate.allow_background_admission(crate::canonicalization::RebuildAdmission::Fixed(2)),
+            2
+        );
+        assert_eq!(gate.available_admission_permits(), 2);
+        assert_eq!(
+            gate.allow_background_admission(crate::canonicalization::RebuildAdmission::Fixed(9)),
+            4
+        );
+        assert_eq!(gate.available_admission_permits(), 4);
+        assert_eq!(
+            gate.allow_background_admission(crate::canonicalization::RebuildAdmission::Fixed(1)),
+            4
+        );
+
+        let small_host = Reconstructor::with_capacity(1);
+        assert_eq!(
+            small_host
+                .allow_background_admission(crate::canonicalization::RebuildAdmission::Fixed(3)),
+            1
+        );
+        assert_eq!(small_host.available_admission_permits(), 1);
+    }
+
+    /// Prints how long 100 queued background rebuilds take to drain and how
+    /// long foreground reconstructions wait for the gate meanwhile, per host
+    /// size and background admission. Work is timed sleep, so this measures
+    /// the gate's scheduling alone, not CPU contention.
+    /// `cargo test -p guardian-server --lib rebuild_admission_scheduling -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "measurement, prints a report"]
+    async fn rebuild_admission_scheduling_report() {
+        const REBUILDS: usize = 100;
+        const REBUILD: Duration = Duration::from_millis(40);
+        const PUSH: Duration = Duration::from_millis(10);
+        const PUSH_EVERY: Duration = Duration::from_millis(20);
+
+        println!(
+            "| vCPU | CPU permits | admission | drain s | push wait p50 ms | p95 ms | max ms |"
+        );
+        println!("|---:|---:|---:|---:|---:|---:|---:|");
+        for cpu_permits in [1usize, 2, 4] {
+            for admission in 1..=cpu_permits {
+                let gate = Reconstructor::with_capacity(cpu_permits);
+                gate.allow_background_admission(crate::canonicalization::RebuildAdmission::Fixed(
+                    admission,
+                ));
+                let started = std::time::Instant::now();
+                let background: Vec<_> = (0..REBUILDS)
+                    .map(|_| {
+                        let gate = gate.clone();
+                        tokio::spawn(async move {
+                            gate.run_background(|| {
+                                std::thread::sleep(REBUILD);
+                                Ok::<(), String>(())
+                            })
+                            .await
+                            .unwrap()
+                        })
+                    })
+                    .collect();
+                let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let pushes = tokio::spawn({
+                    let gate = gate.clone();
+                    let drained = drained.clone();
+                    async move {
+                        let mut waits = Vec::new();
+                        while !drained.load(Ordering::SeqCst) {
+                            let asked = std::time::Instant::now();
+                            let waited = gate
+                                .run(move || {
+                                    let wait = asked.elapsed();
+                                    std::thread::sleep(PUSH);
+                                    Ok::<Duration, String>(wait)
+                                })
+                                .await
+                                .unwrap();
+                            waits.push(waited.as_secs_f64() * 1_000.0);
+                            tokio::time::sleep(PUSH_EVERY).await;
+                        }
+                        waits
+                    }
+                });
+                for rebuild in background {
+                    rebuild.await.unwrap();
+                }
+                let drain = started.elapsed().as_secs_f64();
+                drained.store(true, Ordering::SeqCst);
+                let mut waits = pushes.await.unwrap();
+                waits.sort_by(f64::total_cmp);
+                let at = |q: f64| waits[((waits.len() - 1) as f64 * q).round() as usize];
+                println!(
+                    "| {} | {cpu_permits} | {admission} | {drain:.1} | {:.0} | {:.0} | {:.0} |",
+                    cpu_permits * 2,
+                    at(0.5),
+                    at(0.95),
+                    waits.last().copied().unwrap_or_default(),
+                );
+            }
+        }
     }
 
     /// Run two reconstructions concurrently through `gate` and report the peak
